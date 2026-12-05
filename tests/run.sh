@@ -130,6 +130,18 @@ expect 1 "usuário 00" "$check_image" "00"
 echo "== check-telemetry"
 telemetry="$root/tests/telemetry"
 expect 0 "telemetria no padrão, com um span de banco sem parâmetro" node "$check_telemetry" "$telemetry/good" acme-api
+# Os valores que a plataforma injeta, conferidos um a um: um serviço que escreve a
+# própria versão ou o próprio ambiente no código não passa.
+expect 0 "atributos de recurso iguais aos injetados" node "$check_telemetry" "$telemetry/good" acme-api \
+  service.namespace=acme service.version=0123456789ab service.instance.id=acme-api-7d9f8c6b5-x2x4z deployment.environment.name=test
+expect 1 "ambiente diferente do injetado" node "$check_telemetry" "$telemetry/good" acme-api deployment.environment.name=staging
+said 'deployment.environment.name é "test", esperado "staging"'
+expect 1 "versão diferente da injetada" node "$check_telemetry" "$telemetry/good" acme-api service.version=ffffffffffff
+said 'service.version é "0123456789ab", esperado "ffffffffffff"'
+expect 2 "atributo esperado sem valor" node "$check_telemetry" "$telemetry/good" acme-api service.version
+said "uso:"
+expect 1 "linha de registro com trace_id e sem span_id" node "$check_telemetry" "$telemetry/log-without-span" acme-api
+said "nenhuma linha do registro tem o trace_id"
 expect 1 "nome de serviço diferente do esperado" node "$check_telemetry" "$telemetry/good" acme-web
 said 'service.name é "acme-api"'
 expect 1 "recurso sem service.version" node "$check_telemetry" "$telemetry/missing-attribute" acme-api

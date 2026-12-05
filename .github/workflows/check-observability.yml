@@ -6,8 +6,8 @@ name: check-observability
 # padrão. Não sabe em que linguagem o serviço foi escrito. É chamado com `uses:` pelo
 # repositório do produto, uma vez por serviço.
 #
-# Quem chama dá as permissões do job: contents: read, id-token: write e, se a imagem
-# está num registro que pede login, packages: read. A segunda serve só para este
+# Quem chama dá as permissões do job: contents: read, id-token: write e, com `login`
+# ligado, packages: read. A segunda serve só para este
 # workflow descobrir em que commit ele mesmo está, e buscar o próprio script nesse
 # commit.
 #
@@ -42,7 +42,7 @@ on:
         type: string
         default: ''
       login:
-        description: Entrar no registro da imagem com o token do job
+        description: Entrar no ghcr.io com o token do job, para baixar a imagem. Só vale para imagem do ghcr.io
         type: boolean
         default: true
       runner:
@@ -61,8 +61,11 @@ jobs:
       REQUEST_PATH: ${{ inputs.request_path }}
       SERVICE_ENV: ${{ inputs.env }}
       COMPOSE_FILE_PATH: ${{ inputs.compose_file }}
-      # Um nome por execução: num runner persistente, duas execuções não se cruzam.
-      NAME: check-observability-${{ github.run_id }}-${{ github.run_attempt }}
+      LOGIN: ${{ inputs.login }}
+      # Um nome por execução e por serviço: num runner persistente, duas execuções
+      # não se cruzam, nem dois serviços da mesma execução. É conferido, com o
+      # serviço, antes de qualquer uso.
+      NAME: check-observability-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.service }}
       # otel/opentelemetry-collector-contrib 0.166.0
       COLLECTOR_IMAGE: otel/opentelemetry-collector-contrib@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
     steps:
@@ -86,6 +89,10 @@ jobs:
           done <<<"$SERVICE_ENV"
           if [ -n "$COMPOSE_FILE_PATH" ]; then
             [[ "$COMPOSE_FILE_PATH" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ && "$COMPOSE_FILE_PATH" != *..* ]] || refuse "compose_file inválido"
+          fi
+          # O token do job só é entregue ao registro do próprio GitHub.
+          if [ "$LOGIN" = "true" ] && [ "${IMAGE%%/*}" != "ghcr.io" ]; then
+            refuse "login: só entra no ghcr.io; para imagem de outro registro, passe login: false"
           fi
           digest="${IMAGE##*@sha256:}"
           {
@@ -140,22 +147,23 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: entrar no registro
-        if: inputs.login
+      # A credencial fica num diretório só deste job, apagado em seguida: o runner
+      # pode ser persistente e compartilhado, e sair do registro na configuração de
+      # todos derrubaria o login de outro job no meio de um download.
+      - name: baixar a imagem
         env:
           TOKEN: ${{ github.token }}
           REGISTRY: ${{ steps.inputs.outputs.registry }}
-        run: printf '%s' "$TOKEN" | docker login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
-
-      - name: baixar a imagem
-        run: docker pull --quiet "$IMAGE"
-
-      # O runner pode ser persistente: a credencial não fica no disco dele.
-      - name: sair do registro
-        if: always() && inputs.login
-        env:
-          REGISTRY: ${{ steps.inputs.outputs.registry }}
-        run: docker logout "$REGISTRY"
+        run: |
+          config="$RUNNER_TEMP/check-observability/docker"
+          trap 'rm -rf "$config"' EXIT
+          if [ "$LOGIN" = "true" ]; then
+            mkdir -p "$config"
+            printf '%s' "$TOKEN" | docker --config "$config" login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+            docker --config "$config" pull --quiet "$IMAGE"
+          else
+            docker pull --quiet "$IMAGE"
+          fi
 
       # O coletor recebe OTLP por HTTP e grava um arquivo por sinal. A configuração
       # entra por cópia e os arquivos saem por cópia: nenhum diretório do runner é
@@ -254,17 +262,27 @@ jobs:
           docker stop --time 90 "$NAME-service" >/dev/null || true
           docker stop --time 30 "$NAME-collector" >/dev/null || true
 
+      # Também quando um passo anterior falhou: é daqui que sai o que se mostra.
       - name: recolher a telemetria
+        if: always()
         run: |
           out="$RUNNER_TEMP/check-observability/out"
-          docker logs "$NAME-service" >"$out/stdout.log" 2>"$out/stderr.log"
+          mkdir -p "$out"
+          docker logs "$NAME-service" >"$out/stdout.log" 2>"$out/stderr.log" || true
           # Um sinal que não chegou não tem arquivo: a conferência acusa a falta.
           docker cp "$NAME-collector:/out/traces.jsonl" "$out/traces.jsonl" || true
           docker cp "$NAME-collector:/out/metrics.jsonl" "$out/metrics.jsonl" || true
 
+      # Os valores são os que o passo "subir o serviço" injetou: um serviço que
+      # escreve a própria identidade no código não passa.
       - name: conferir
+        env:
+          NAMESPACE: ${{ steps.inputs.outputs.namespace }}
+          VERSION: ${{ steps.inputs.outputs.version }}
         run: |
-          node "$RUNNER_TEMP/check-observability/scripts/check-telemetry.mjs" "$RUNNER_TEMP/check-observability/out" "$SERVICE"
+          node "$RUNNER_TEMP/check-observability/scripts/check-telemetry.mjs" "$RUNNER_TEMP/check-observability/out" "$SERVICE" \
+            "service.namespace=$NAMESPACE" "service.version=$VERSION" \
+            "service.instance.id=$SERVICE-check" "deployment.environment.name=test"
 
       # A saída do serviço e do coletor, para quem lê a execução que falhou. Só a
       # saída padrão de erro do serviço e o fim do coletor: o registro do serviço já

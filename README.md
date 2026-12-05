@@ -112,9 +112,9 @@ O serviço recebe as variáveis que a plataforma injeta, com valores de teste:
 
 | O que é conferido | A regra |
 | :--- | :--- |
-| Recurso | Todo trace e toda métrica trazem `service.name` (o esperado), `service.namespace`, `service.version`, `service.instance.id` e `deployment.environment.name` (`production`, `staging`, `test` ou `development`) |
+| Recurso | Todo trace e toda métrica trazem `service.name`, `service.namespace`, `service.version`, `service.instance.id` e `deployment.environment.name`, com exatamente os valores que o workflow injetou: identidade escrita no código não passa |
 | Sinais | Chega pelo menos um span de servidor e um ponto de `http.server.request.duration` |
-| Registro | Toda linha da saída padrão é um objeto JSON com `time`, `level` e `msg`, e pelo menos uma traz o `trace_id` de um trace recebido |
+| Registro | Toda linha da saída padrão é um objeto JSON com `time`, `level` e `msg`, e pelo menos uma traz o `trace_id` de um trace recebido, com o `span_id` |
 | Saúde | `/healthz` e `/readyz` respondem 200, e não geram span nem ponto de métrica |
 | O que não sai do serviço | Cabeçalho de autorização ou de cookie e valor de parâmetro de consulta ao banco, em span, em métrica e no registro; no registro, também o endereço de quem pediu e a consulta da URL |
 
@@ -142,7 +142,7 @@ jobs:
 | `request_path` | `/` | Caminho de um pedido `GET` que o serviço atende com 2xx, sem consulta |
 | `env` | vazio | Variáveis de ambiente de teste, um `NOME=valor` por linha. Nunca um segredo: o valor fica à vista na definição do workflow. As que o padrão define são recusadas |
 | `compose_file` | vazio | Arquivo do Docker Compose com as dependências do serviço. Cada uma entra na rede do teste com o nome que tem no arquivo |
-| `login` | `true` | Entrar no registro da imagem com o token do job |
+| `login` | `true` | Entrar no `ghcr.io` com o token do job, para baixar a imagem. Com imagem de outro registro, o workflow recusa: passe `false` |
 | `runner` | `ubuntu-latest` | Um rótulo, ou uma lista JSON de rótulos |
 
 O runner precisa de `docker`, `git`, `curl` e `node`, e de `docker compose` quando há
@@ -152,7 +152,7 @@ O script também roda à mão, sobre um diretório com `traces.jsonl`, `metrics.
 `stdout.log`, `healthz` e `readyz`:
 
 ```bash
-node scripts/check-telemetry.mjs <diretório> <service.name esperado>
+node scripts/check-telemetry.mjs <diretório> <service.name esperado> [atributo=valor ...]
 ```
 
 ## Desenvolver

@@ -3,7 +3,11 @@
 // fora: lê o que um coletor gravou em arquivo e o que o serviço escreveu na saída
 // padrão. Não sabe em que linguagem o serviço foi escrito.
 //
-// uso: check-telemetry.mjs <diretório> <service.name esperado>
+// uso: check-telemetry.mjs <diretório> <service.name esperado> [atributo=valor ...]
+//
+// Cada atributo=valor é um atributo de recurso que tem de vir com exatamente esse
+// valor: é como quem roda o serviço confere que a identidade foi lida do ambiente, e
+// não escrita no código.
 //
 // O diretório tem:
 //   traces.jsonl   o que o exportador de arquivo do coletor gravou dos traces
@@ -24,8 +28,15 @@ const fail = (code, message) => {
   process.exit(code);
 };
 
-const [directory, service] = process.argv.slice(2);
-if (!directory || !service) fail(2, "uso: check-telemetry.mjs <diretório> <service.name esperado>");
+const usage = "uso: check-telemetry.mjs <diretório> <service.name esperado> [atributo=valor ...]";
+const [directory, service, ...pairs] = process.argv.slice(2);
+if (!directory || !service) fail(2, usage);
+const expected = new Map([["service.name", service]]);
+for (const pair of pairs) {
+  const at = pair.indexOf("=");
+  if (at < 1 || at === pair.length - 1) fail(2, usage);
+  expected.set(pair.slice(0, at), pair.slice(at + 1));
+}
 
 const files = ["traces.jsonl", "metrics.jsonl", "stdout.log", "healthz", "readyz"];
 for (const file of files) {
@@ -86,8 +97,11 @@ const checkResource = (signal, resource) => {
   for (const key of required) {
     if (!attributes.get(key)) found(`${signal}: falta ${key} no recurso`);
   }
-  const got = attributes.get("service.name");
-  if (got && got !== service) found(`${signal}: service.name é "${got}", esperado "${service}"`);
+  for (const [key, want] of expected) {
+    const got = attributes.get(key);
+    if (got !== undefined && got !== "" && got !== want) found(`${signal}: ${key} é "${got}", esperado "${want}"`);
+    if ((got === undefined || got === "") && !required.includes(key)) found(`${signal}: falta ${key} no recurso`);
+  }
   const environment = attributes.get("deployment.environment.name");
   if (environment && !environments.includes(environment)) {
     found(`${signal}: deployment.environment.name é "${environment}", fora de ${environments.join(", ")}`);
@@ -149,6 +163,7 @@ if (durationPoints === 0) found("métricas: nenhum ponto de http.server.request.
 
 // Registro.
 const hex32 = /^[0-9a-f]{32}$/;
+const hex16 = /^[0-9a-f]{16}$/;
 let correlated = false;
 lines("stdout.log").forEach((line, index) => {
   const where = `stdout.log, linha ${index + 1}`;
@@ -168,11 +183,17 @@ lines("stdout.log").forEach((line, index) => {
   for (const key of Object.keys(record)) {
     if (isRefused(key, refusedInLog)) found(`${where}: o campo ${key} não pode sair do serviço`);
   }
-  if (typeof record.trace_id === "string" && hex32.test(record.trace_id) && traceIds.has(record.trace_id)) {
+  if (
+    typeof record.trace_id === "string" &&
+    hex32.test(record.trace_id) &&
+    traceIds.has(record.trace_id) &&
+    typeof record.span_id === "string" &&
+    hex16.test(record.span_id)
+  ) {
     correlated = true;
   }
 });
-if (!correlated) found("registro: nenhuma linha do registro tem o trace_id de um trace recebido");
+if (!correlated) found("registro: nenhuma linha do registro tem o trace_id de um trace recebido, com o span_id");
 
 // Saúde.
 for (const probe of ["healthz", "readyz"]) {
