@@ -197,10 +197,25 @@ jobs:
                 exporters: [file/metrics]
           CONFIG
           docker create --name "$NAME-collector" --network "$NAME" --network-alias collector \
-            --user 0:0 -v "$NAME:/out" \
+            --user 0:0 -v "$NAME:/out" --publish 127.0.0.1::4318 \
             "$COLLECTOR_IMAGE" --config /etc/check-observability.yaml >/dev/null
           docker cp "$RUNNER_TEMP/check-observability/collector.yaml" "$NAME-collector:/etc/check-observability.yaml"
           docker start "$NAME-collector" >/dev/null
+          # O contêiner no ar não é o coletor escutando: um serviço que sobe, atende e
+          # para em menos de um segundo enviaria tudo a uma porta ainda fechada, e a
+          # conferência acusaria o serviço de não enviar nada. Qualquer resposta HTTP
+          # serve de sinal.
+          address="$(docker port "$NAME-collector" 4318/tcp | head -n 1)"
+          [[ "$address" =~ ^127\.0\.0\.1:[0-9]+$ ]] || { echo "::error::o coletor não publicou a porta"; exit 1; }
+          ready=false
+          for _ in $(seq 1 30); do
+            if curl -s -o /dev/null --max-time 2 "http://$address/"; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          [ "$ready" = "true" ] || { echo "::error::o coletor não ficou pronto em 30 s"; exit 1; }
 
       # As dependências sobem pelo arquivo de quem chama, e entram na rede do teste
       # com o nome que têm no arquivo: é por esse nome que o serviço as acha.
@@ -292,6 +307,8 @@ jobs:
         run: |
           echo "== saída de erro do serviço"
           tail -n 50 "$RUNNER_TEMP/check-observability/out/stderr.log" 2>/dev/null || true
+          echo "== o que foi recolhido"
+          wc -c "$RUNNER_TEMP/check-observability/out"/* 2>/dev/null || true
           echo "== coletor"
           docker logs --tail 50 "$NAME-collector" 2>&1 || true
 
