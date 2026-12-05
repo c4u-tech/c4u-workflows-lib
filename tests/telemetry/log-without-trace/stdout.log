@@ -1,0 +1,2 @@
+{"time":"2026-01-01T00:00:00Z","level":"INFO","msg":"listening","version":"0123456789ab"}
+{"time":"2026-01-01T00:00:01Z","level":"INFO","msg":"request","http.request.method":"POST","http.route":"/api/visit","http.response.status_code":200,"duration_ms":4}
