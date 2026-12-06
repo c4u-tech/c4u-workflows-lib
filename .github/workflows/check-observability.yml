@@ -1,0 +1,324 @@
+name: check-observability
+
+# Confere que a imagem de um serviço segue o padrão de observabilidade, pelo lado de
+# fora: roda a imagem ao lado de um coletor OpenTelemetry que grava em arquivo, faz
+# alguns pedidos, para o serviço e lê o que ele enviou e o que escreveu na saída
+# padrão. Não sabe em que linguagem o serviço foi escrito. É chamado com `uses:` pelo
+# repositório do produto, uma vez por serviço.
+#
+# Quem chama dá as permissões do job: contents: read, id-token: write e, com `login`
+# ligado, packages: read. A segunda serve só para este
+# workflow descobrir em que commit ele mesmo está, e buscar o próprio script nesse
+# commit.
+#
+# Só uma ação, do GitHub e fixada por commit. O resto são comandos do Docker, curl e
+# node. Nenhuma entrada é interpolada num comando: todas chegam por variável de
+# ambiente e são conferidas antes do uso.
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: A imagem do serviço, por digest, como ghcr.io/<dono>/<nome>@sha256:<64 hex>
+        type: string
+        required: true
+      service:
+        description: Nome do serviço. É o service.name que a telemetria tem de trazer
+        type: string
+        required: true
+      port:
+        description: Porta HTTP do serviço dentro do contêiner
+        type: number
+        default: 8080
+      request_path:
+        description: Caminho de um pedido GET que o serviço atende com 2xx, sem consulta
+        type: string
+        default: /
+      env:
+        description: Variáveis de ambiente de teste do serviço, um NOME=valor por linha. Nunca um segredo
+        type: string
+        default: ''
+      compose_file:
+        description: Arquivo do Docker Compose com as dependências do serviço, relativo à raiz do repositório
+        type: string
+        default: ''
+      login:
+        description: Entrar no ghcr.io com o token do job, para baixar a imagem. Só vale para imagem do ghcr.io
+        type: boolean
+        default: true
+      runner:
+        description: Runner do job. Um rótulo, ou uma lista JSON de rótulos
+        type: string
+        default: ubuntu-latest
+
+jobs:
+  check:
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 20
+    env:
+      IMAGE: ${{ inputs.image }}
+      SERVICE: ${{ inputs.service }}
+      PORT: ${{ inputs.port }}
+      REQUEST_PATH: ${{ inputs.request_path }}
+      SERVICE_ENV: ${{ inputs.env }}
+      COMPOSE_FILE_PATH: ${{ inputs.compose_file }}
+      LOGIN: ${{ inputs.login }}
+      # Um nome por execução e por serviço: num runner persistente, duas execuções
+      # não se cruzam, nem dois serviços da mesma execução. É conferido, com o
+      # serviço, antes de qualquer uso.
+      NAME: check-observability-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.service }}
+      # otel/opentelemetry-collector-contrib 0.166.0
+      COLLECTOR_IMAGE: otel/opentelemetry-collector-contrib@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+    steps:
+      - name: conferir as entradas
+        id: inputs
+        run: |
+          refuse() {
+            echo "::error::$1"
+            exit 2
+          }
+          [[ "$IMAGE" =~ ^[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9][a-z0-9._-]*)+@sha256:[0-9a-f]{64}$ ]] || refuse "image inválida: registro/dono/nome@sha256:<digest>"
+          [[ "$SERVICE" =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ && ${#SERVICE} -le 63 ]] || refuse "service inválido: minúsculas, dígitos e hífen"
+          [[ "$PORT" =~ ^[0-9]{1,5}$ && "$PORT" -ge 1 && "$PORT" -le 65535 ]] || refuse "port inválida"
+          [[ "$REQUEST_PATH" =~ ^/[A-Za-z0-9._~/-]*$ && "$REQUEST_PATH" != *..* ]] || refuse "request_path inválido: um caminho, sem consulta"
+          # As variáveis que o padrão define são postas aqui, com valores de teste, e
+          # não por quem chama.
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || refuse "env: cada linha é NOME=valor"
+            [[ "$line" =~ ^(OTEL_|PORT=|POD_NAME=|NODE_IP=) ]] && refuse "env: ${line%%=*} é posta por este workflow"
+          done <<<"$SERVICE_ENV"
+          if [ -n "$COMPOSE_FILE_PATH" ]; then
+            [[ "$COMPOSE_FILE_PATH" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ && "$COMPOSE_FILE_PATH" != *..* ]] || refuse "compose_file inválido"
+          fi
+          # O token do job só é entregue ao registro do próprio GitHub.
+          if [ "$LOGIN" = "true" ] && [ "${IMAGE%%/*}" != "ghcr.io" ]; then
+            refuse "login: só entra no ghcr.io; para imagem de outro registro, passe login: false"
+          fi
+          digest="${IMAGE##*@sha256:}"
+          {
+            echo "registry=${IMAGE%%/*}"
+            echo "namespace=${SERVICE%%-*}"
+            echo "version=${digest:0:12}"
+          } >>"$GITHUB_OUTPUT"
+
+      # O script mora no repositório deste workflow, e não no de quem chama. O commit
+      # em que este workflow está vem do token OIDC do job, que o GitHub assina:
+      # nenhuma entrada de quem chama escolhe de onde o script vem.
+      - name: descobrir o commit deste workflow
+        id: self
+        run: |
+          token="$(curl -fsS \
+            -H @<(printf 'Authorization: Bearer %s' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?falta a permissão id-token: write no job que chama}") \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=check-observability")"
+          claims="$(node -e '
+            const token = JSON.parse(require("fs").readFileSync(0, "utf8")).value;
+            const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+            console.log(claims.job_workflow_ref.split("/").slice(0, 2).join("/"));
+            console.log(claims.job_workflow_sha);
+          ' <<<"$token")"
+          repository="$(sed -n 1p <<<"$claims")"
+          sha="$(sed -n 2p <<<"$claims")"
+          [[ "$repository" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || { echo "::error::repositório do workflow ilegível"; exit 1; }
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit do workflow ilegível"; exit 1; }
+          {
+            echo "repository=$repository"
+            echo "sha=$sha"
+          } >>"$GITHUB_OUTPUT"
+
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ steps.self.outputs.repository }}
+          ref: ${{ steps.self.outputs.sha }}
+          path: .check-observability
+          persist-credentials: false
+
+      - name: guardar o script fora da cópia do produto
+        run: |
+          rm -rf "$RUNNER_TEMP/check-observability"
+          mkdir -p "$RUNNER_TEMP/check-observability/out"
+          mv .check-observability/scripts "$RUNNER_TEMP/check-observability/scripts"
+          rm -rf .check-observability
+
+      # Só o arquivo de composição das dependências é lido da cópia do produto.
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: inputs.compose_file != ''
+        with:
+          persist-credentials: false
+
+      # A credencial fica num diretório só deste job, apagado em seguida: o runner
+      # pode ser persistente e compartilhado, e sair do registro na configuração de
+      # todos derrubaria o login de outro job no meio de um download.
+      - name: baixar a imagem
+        env:
+          TOKEN: ${{ github.token }}
+          REGISTRY: ${{ steps.inputs.outputs.registry }}
+        run: |
+          config="$RUNNER_TEMP/check-observability/docker"
+          trap 'rm -rf "$config"' EXIT
+          if [ "$LOGIN" = "true" ]; then
+            mkdir -p "$config"
+            printf '%s' "$TOKEN" | docker --config "$config" login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+            docker --config "$config" pull --quiet "$IMAGE"
+          else
+            docker pull --quiet "$IMAGE"
+          fi
+
+      # O coletor recebe OTLP por HTTP e grava um arquivo por sinal. A configuração
+      # entra por cópia e os arquivos saem por cópia: nenhum diretório do runner é
+      # montado em contêiner. O usuário 0 é só para escrever no volume, que nasce do
+      # root; o coletor não é a peça conferida.
+      - name: subir o coletor
+        run: |
+          docker network create "$NAME" >/dev/null
+          docker volume create "$NAME" >/dev/null
+          cat >"$RUNNER_TEMP/check-observability/collector.yaml" <<'CONFIG'
+          receivers:
+            otlp:
+              protocols:
+                http:
+                  endpoint: 0.0.0.0:4318
+          exporters:
+            file/traces:
+              path: /out/traces.jsonl
+            file/metrics:
+              path: /out/metrics.jsonl
+          service:
+            telemetry:
+              metrics:
+                level: none
+            pipelines:
+              traces:
+                receivers: [otlp]
+                exporters: [file/traces]
+              metrics:
+                receivers: [otlp]
+                exporters: [file/metrics]
+          CONFIG
+          docker create --name "$NAME-collector" --network "$NAME" --network-alias collector \
+            --user 0:0 -v "$NAME:/out" --publish 127.0.0.1::4318 \
+            "$COLLECTOR_IMAGE" --config /etc/check-observability.yaml >/dev/null
+          docker cp "$RUNNER_TEMP/check-observability/collector.yaml" "$NAME-collector:/etc/check-observability.yaml"
+          docker start "$NAME-collector" >/dev/null
+          # O contêiner no ar não é o coletor escutando: um serviço que sobe, atende e
+          # para em menos de um segundo enviaria tudo a uma porta ainda fechada, e a
+          # conferência acusaria o serviço de não enviar nada. Qualquer resposta HTTP
+          # serve de sinal.
+          address="$(docker port "$NAME-collector" 4318/tcp | head -n 1)"
+          [[ "$address" =~ ^127\.0\.0\.1:[0-9]+$ ]] || { echo "::error::o coletor não publicou a porta"; exit 1; }
+          ready=false
+          for _ in $(seq 1 30); do
+            if curl -s -o /dev/null --max-time 2 "http://$address/"; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          [ "$ready" = "true" ] || { echo "::error::o coletor não ficou pronto em 30 s"; exit 1; }
+
+      # As dependências sobem pelo arquivo de quem chama, e entram na rede do teste
+      # com o nome que têm no arquivo: é por esse nome que o serviço as acha.
+      - name: subir as dependências
+        if: inputs.compose_file != ''
+        run: |
+          docker compose -p "$NAME" -f "$COMPOSE_FILE_PATH" up --detach --wait --quiet-pull
+          for container in $(docker compose -p "$NAME" -f "$COMPOSE_FILE_PATH" ps --quiet); do
+            alias="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$container")"
+            docker network connect --alias "$alias" "$NAME" "$container"
+          done
+
+      # As variáveis são as que a plataforma injeta, com valores de teste. O ambiente
+      # é `test`, da lista fechada do padrão.
+      - name: subir o serviço
+        env:
+          NAMESPACE: ${{ steps.inputs.outputs.namespace }}
+          VERSION: ${{ steps.inputs.outputs.version }}
+        run: |
+          args=()
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            args+=(--env "$line")
+          done <<<"$SERVICE_ENV"
+          docker run --detach --name "$NAME-service" --network "$NAME" \
+            --publish "127.0.0.1::$PORT" \
+            "${args[@]}" \
+            --env "PORT=$PORT" \
+            --env "POD_NAME=$SERVICE-check" \
+            --env "OTEL_SERVICE_NAME=$SERVICE" \
+            --env "OTEL_RESOURCE_ATTRIBUTES=service.namespace=$NAMESPACE,service.version=$VERSION,service.instance.id=$SERVICE-check,deployment.environment.name=test" \
+            --env "OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318" \
+            --env "OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf" \
+            "$IMAGE" >/dev/null
+
+      - name: fazer os pedidos
+        run: |
+          out="$RUNNER_TEMP/check-observability/out"
+          address="$(docker port "$NAME-service" "$PORT/tcp" | head -n 1)"
+          [[ "$address" =~ ^127\.0\.0\.1:[0-9]+$ ]] || { echo "::error::o serviço não publicou a porta $PORT"; exit 1; }
+          code() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://$address$1" || true; }
+          # Até um minuto para o serviço ficar pronto. O que vale é a última resposta.
+          for _ in $(seq 1 30); do
+            [ "$(code /readyz)" = "200" ] && break
+            sleep 2
+          done
+          code /healthz >"$out/healthz"
+          code /readyz >"$out/readyz"
+          for _ in 1 2 3; do
+            status="$(code "$REQUEST_PATH")"
+            [[ "$status" =~ ^2[0-9][0-9]$ ]] || { echo "::error::$REQUEST_PATH respondeu $status"; exit 1; }
+          done
+
+      # No SIGTERM o serviço envia o que ainda tem. Só depois o coletor para, e grava
+      # o que recebeu.
+      - name: parar o serviço e o coletor
+        if: always()
+        run: |
+          docker stop --time 90 "$NAME-service" >/dev/null || true
+          docker stop --time 30 "$NAME-collector" >/dev/null || true
+
+      # Também quando um passo anterior falhou: é daqui que sai o que se mostra.
+      - name: recolher a telemetria
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/check-observability/out"
+          mkdir -p "$out"
+          docker logs "$NAME-service" >"$out/stdout.log" 2>"$out/stderr.log" || true
+          # Um sinal que não chegou não tem arquivo: a conferência acusa a falta.
+          docker cp "$NAME-collector:/out/traces.jsonl" "$out/traces.jsonl" || true
+          docker cp "$NAME-collector:/out/metrics.jsonl" "$out/metrics.jsonl" || true
+
+      # Os valores são os que o passo "subir o serviço" injetou: um serviço que
+      # escreve a própria identidade no código não passa.
+      - name: conferir
+        env:
+          NAMESPACE: ${{ steps.inputs.outputs.namespace }}
+          VERSION: ${{ steps.inputs.outputs.version }}
+        run: |
+          node "$RUNNER_TEMP/check-observability/scripts/check-telemetry.mjs" "$RUNNER_TEMP/check-observability/out" "$SERVICE" \
+            "service.namespace=$NAMESPACE" "service.version=$VERSION" \
+            "service.instance.id=$SERVICE-check" "deployment.environment.name=test"
+
+      # A saída do serviço e do coletor, para quem lê a execução que falhou. Só a
+      # saída padrão de erro do serviço e o fim do coletor: o registro do serviço já
+      # foi conferido, e não é copiado para o log do job.
+      - name: mostrar o que falhou
+        if: failure()
+        run: |
+          echo "== saída de erro do serviço"
+          tail -n 50 "$RUNNER_TEMP/check-observability/out/stderr.log" 2>/dev/null || true
+          echo "== o que foi recolhido"
+          wc -c "$RUNNER_TEMP/check-observability/out"/* 2>/dev/null || true
+          echo "== coletor"
+          docker logs --tail 50 "$NAME-collector" 2>&1 || true
+
+      - name: derrubar tudo
+        if: always()
+        run: |
+          docker rm --force --volumes "$NAME-service" "$NAME-collector" >/dev/null 2>&1 || true
+          if [ -n "$COMPOSE_FILE_PATH" ] && [ -f "$COMPOSE_FILE_PATH" ]; then
+            docker compose -p "$NAME" -f "$COMPOSE_FILE_PATH" down --volumes --timeout 10 >/dev/null 2>&1 || true
+          fi
+          docker network rm "$NAME" >/dev/null 2>&1 || true
+          docker volume rm "$NAME" >/dev/null 2>&1 || true
+          rm -rf "$RUNNER_TEMP/check-observability"

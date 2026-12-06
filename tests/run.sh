@@ -80,6 +80,16 @@ expect() {
   fi
 }
 
+# said confere que a saída do último caso traz o trecho: um script que sai com o
+# código certo pelo motivo errado não passa.
+said() {
+  if ! grep -qF -- "$1" "$tmp/log"; then
+    echo "FALHOU: a saída não diz \"$1\""
+    sed 's/^/    /' "$tmp/log"
+    failures=$((failures + 1))
+  fi
+}
+
 fixtures() {
   rm -rf "$tmp/fixtures"
   mkdir -p "$tmp/fixtures"
@@ -89,6 +99,7 @@ check_dockerfile="$root/scripts/check-dockerfile.sh"
 check_image="$root/scripts/check-image.sh"
 install_grype="$root/scripts/install-grype.sh"
 request_deploy="$root/scripts/request-deploy.sh"
+check_telemetry="$root/scripts/check-telemetry.mjs"
 
 echo "== check-dockerfile"
 expect 0 "todo FROM com digest" "$check_dockerfile" "$root/tests/dockerfiles/good/Dockerfile"
@@ -115,6 +126,44 @@ expect 1 "usuário vazio" "$check_image" ""
 expect 1 "usuário 0" "$check_image" "0"
 expect 1 "usuário 0:0" "$check_image" "0:0"
 expect 1 "usuário 00" "$check_image" "00"
+
+echo "== check-telemetry"
+telemetry="$root/tests/telemetry"
+expect 0 "telemetria no padrão, com um span de banco sem parâmetro" node "$check_telemetry" "$telemetry/good" acme-api
+# Os valores que a plataforma injeta, conferidos um a um: um serviço que escreve a
+# própria versão ou o próprio ambiente no código não passa.
+expect 0 "atributos de recurso iguais aos injetados" node "$check_telemetry" "$telemetry/good" acme-api \
+  service.namespace=acme service.version=0123456789ab service.instance.id=acme-api-7d9f8c6b5-x2x4z deployment.environment.name=test
+expect 1 "ambiente diferente do injetado" node "$check_telemetry" "$telemetry/good" acme-api deployment.environment.name=staging
+said 'deployment.environment.name é "test", esperado "staging"'
+expect 1 "versão diferente da injetada" node "$check_telemetry" "$telemetry/good" acme-api service.version=ffffffffffff
+said 'service.version é "0123456789ab", esperado "ffffffffffff"'
+expect 2 "atributo esperado sem valor" node "$check_telemetry" "$telemetry/good" acme-api service.version
+said "uso:"
+expect 1 "linha de registro com trace_id e sem span_id" node "$check_telemetry" "$telemetry/log-without-span" acme-api
+said "nenhuma linha do registro tem o trace_id"
+expect 1 "nome de serviço diferente do esperado" node "$check_telemetry" "$telemetry/good" acme-web
+said 'service.name é "acme-api"'
+expect 1 "recurso sem service.version" node "$check_telemetry" "$telemetry/missing-attribute" acme-api
+said 'falta service.version'
+expect 1 "ambiente fora da lista fechada" node "$check_telemetry" "$telemetry/wrong-environment" acme-api
+said 'deployment.environment.name é "prod"'
+expect 1 "linha de registro que não é JSON" node "$check_telemetry" "$telemetry/log-not-json" acme-api
+said 'stdout.log, linha 1'
+expect 1 "nenhuma linha de registro com o trace_id de um trace recebido" node "$check_telemetry" "$telemetry/log-without-trace" acme-api
+said 'nenhuma linha do registro tem o trace_id'
+expect 1 "span de um pedido de saúde" node "$check_telemetry" "$telemetry/health-traced" acme-api
+said '/healthz'
+expect 1 "campo de registro na lista de recusa" node "$check_telemetry" "$telemetry/forbidden-attribute" acme-api
+said 'client.address'
+expect 1 "span de banco com o valor de um parâmetro" node "$check_telemetry" "$telemetry/sql-parameter" acme-api
+said 'db.query.parameter.0'
+expect 1 "saúde que não responde 200" node "$check_telemetry" "$telemetry/healthz-down" acme-api
+said 'healthz respondeu 503'
+expect 2 "falta o arquivo de traces" node "$check_telemetry" "$telemetry/no-traces" acme-api
+said 'traces.jsonl'
+expect 2 "falta o nome do serviço" node "$check_telemetry" "$telemetry/good"
+said 'uso:'
 
 echo "== install-grype"
 # A soma fixada é a do pacote amd64: noutra arquitetura, recusa antes de baixar.

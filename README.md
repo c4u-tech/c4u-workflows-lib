@@ -1,8 +1,9 @@
 # c4u-workflows-lib
 
-Workflows reutilizáveis do GitHub Actions. Hoje há um: `build-image.yml`, que constrói
-a imagem de um serviço, confere, publica por digest e pede a implantação a um
-repositório de estado.
+Workflows reutilizáveis do GitHub Actions. Hoje há dois: `build-image.yml`, que
+constrói a imagem de um serviço, confere, publica por digest e pede a implantação a um
+repositório de estado; e `check-observability.yml`, que confere se a imagem de um
+serviço segue o padrão de observabilidade.
 
 ## O que o `build-image.yml` faz
 
@@ -98,6 +99,62 @@ Linux em `amd64`, com `docker`, `git`, `curl`, `node`, `tar` e `sha256sum`. Os r
 do GitHub têm todos. A varredura usa um pacote fixado por soma, que só existe aqui
 para `amd64`: noutra arquitetura o passo recusa, com o motivo.
 
+## O que o `check-observability.yml` faz
+
+Roda a imagem do serviço ao lado de um coletor OpenTelemetry que grava em arquivo, faz
+alguns pedidos, para o serviço com `SIGTERM` e lê o que ele enviou e o que escreveu na
+saída padrão. A conferência é pelo lado de fora: não depende da linguagem do serviço
+nem da biblioteca que ele usa.
+
+O serviço recebe as variáveis que a plataforma injeta, com valores de teste:
+`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_PROTOCOL` (`http/protobuf`), `PORT` e `POD_NAME`.
+
+| O que é conferido | A regra |
+| :--- | :--- |
+| Recurso | Todo trace e toda métrica trazem `service.name`, `service.namespace`, `service.version`, `service.instance.id` e `deployment.environment.name`, com exatamente os valores que o workflow injetou: identidade escrita no código não passa |
+| Sinais | Chega pelo menos um span de servidor e um ponto de `http.server.request.duration` |
+| Registro | Toda linha da saída padrão é um objeto JSON com `time`, `level` e `msg`, e pelo menos uma traz o `trace_id` de um trace recebido, com o `span_id` |
+| Saúde | `/healthz` e `/readyz` respondem 200, e não geram span nem ponto de métrica |
+| O que não sai do serviço | Cabeçalho de autorização ou de cookie e valor de parâmetro de consulta ao banco, em span, em métrica e no registro; no registro, também o endereço de quem pediu e a consulta da URL |
+
+### Como um produto chama
+
+```yaml
+jobs:
+  observability:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    uses: c4u-tech/c4u-workflows-lib/.github/workflows/check-observability.yml@<commit> # v1.1.0
+    with:
+      image: ghcr.io/<dono>/<produto>-api@sha256:<digest>
+      service: <produto>-api
+      request_path: /api/version
+```
+
+| Entrada | Padrão | O que é |
+| :--- | :--- | :--- |
+| `image` | obrigatória | A imagem, com o registro e por digest |
+| `service` | obrigatória | Nome do serviço: é o `service.name` esperado |
+| `port` | `8080` | Porta HTTP do serviço dentro do contêiner |
+| `request_path` | `/` | Caminho de um pedido `GET` que o serviço atende com 2xx, sem consulta |
+| `env` | vazio | Variáveis de ambiente de teste, um `NOME=valor` por linha. Nunca um segredo: o valor fica à vista na definição do workflow. As que o padrão define são recusadas |
+| `compose_file` | vazio | Arquivo do Docker Compose com as dependências do serviço. Cada uma entra na rede do teste com o nome que tem no arquivo |
+| `login` | `true` | Entrar no `ghcr.io` com o token do job, para baixar a imagem. Com imagem de outro registro, o workflow recusa: passe `false` |
+| `runner` | `ubuntu-latest` | Um rótulo, ou uma lista JSON de rótulos |
+
+O runner precisa de `docker`, `git`, `curl` e `node`, e de `docker compose` quando há
+`compose_file`. Nenhum diretório do runner é montado em contêiner.
+
+O script também roda à mão, sobre um diretório com `traces.jsonl`, `metrics.jsonl`,
+`stdout.log`, `healthz` e `readyz`:
+
+```bash
+node scripts/check-telemetry.mjs <diretório> <service.name esperado> [atributo=valor ...]
+```
+
 ## Desenvolver
 
 ```bash
@@ -109,7 +166,8 @@ shellcheck scripts/*.sh tests/run.sh
 ```
 
 Os testes não usam Docker nem rede. A CI roda os dois e mais o `build-image.yml`
-inteiro sobre `tests/dockerfiles/good`, sem publicar.
+inteiro sobre `tests/dockerfiles/good`, sem publicar. O `check-observability.yml` não
+roda na CI daqui: precisa de uma imagem que siga o padrão, e é provado por quem chama.
 
 Uma versão nova é uma etiqueta `vX.Y.Z` sobre um commit do `dev`.
 

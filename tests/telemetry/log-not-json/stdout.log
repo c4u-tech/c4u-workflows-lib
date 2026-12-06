@@ -1,0 +1,2 @@
+2026/01/01 00:00:00 listening
+{"time":"2026-01-01T00:00:01Z","level":"INFO","msg":"request","http.request.method":"POST","http.route":"/api/visit","http.response.status_code":200,"duration_ms":4,"trace_id":"5b8efff798038103d269b633813fc60c","span_id":"eee19b7ec3c1b174"}
