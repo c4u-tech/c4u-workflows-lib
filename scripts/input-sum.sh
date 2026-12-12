@@ -33,7 +33,10 @@ done
 # Um ./ na frente (repetido) não muda o caminho; "." sozinho continua sendo ".".
 args=()
 for arg in "$@"; do
-  while [[ "$arg" == ./* ]]; do arg="${arg#./}"; done
+  while [[ "$arg" == ./* ]]; do
+    arg="${arg#./}"
+    while [[ "$arg" == /* ]]; do arg="${arg#/}"; done
+  done
   [ -n "$arg" ] || arg="."
   args+=("$arg")
 done

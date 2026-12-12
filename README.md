@@ -119,7 +119,9 @@ os `build_args`, e procura no registro a marca `in-<soma>`.
 - **Duas marcas.** `<tag>` é a que a implantação conhece. `in-<soma>` guarda a imagem
   das entradas: quando a busca acha, a imagem achada recebe também a `<tag>` e é
   publicada de novo sob ela; quando não acha, o workflow constrói como sempre e publica
-  as duas. `in-` seguido de 64 dígitos hexadecimais é reservado: como `tag`, é recusado.
+  as duas. `in-` seguido de 64 dígitos hexadecimais é reservado: com `reuse_paths`, uma `tag` desse
+  formato é recusada; sem `reuse_paths`, o workflow não confere, e quem chama não deve
+  publicar uma `tag` assim.
 - **A imagem reaproveitada é conferida e varrida** como uma nova. Uma imagem publicada
   há semanas pode ter ganhado vulnerabilidade conhecida desde então. A conferência e a
   varredura não detectam uma imagem plantada.

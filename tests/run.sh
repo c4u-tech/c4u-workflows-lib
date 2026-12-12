@@ -373,6 +373,12 @@ mkdir "$tmp/semgit"
 expect 2 "recusa fora de um repositório git" bash -c 'cd "$0" && exec "$@"' "$tmp/semgit" "$input_sum" Dockerfile app
 said "input-sum:"
 
+# Barras depois do ./ também caem; o que sobra continua sob as mesmas recusas.
+same "$(sum_of Dockerfile app)" "$(sum_of .//Dockerfile .//app)" ".// na frente não muda a soma"
+same "$(sum_of Dockerfile app)" "$(sum_of ././/Dockerfile ././/app)" "./.// na frente não muda a soma"
+expect 2 "./-x continua recusado" in_repo "$input_sum" Dockerfile ./-x
+expect 2 "./../x continua recusado" in_repo "$input_sum" Dockerfile ./../x
+
 # --extra: texto que entra na soma, sempre como texto.
 plain="$(sum_of Dockerfile app)"
 ea="$(sum_of --extra a=1 Dockerfile app)"
