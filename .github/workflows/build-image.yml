@@ -197,7 +197,8 @@ jobs:
       # contexto e os argumentos de construção entram na soma, além dos arquivos. A
       # imagem achada só é aceita com a etiqueta da soma e com a atestação de
       # procedência deste workflow, do mesmo repositório e do mesmo ref; recusada, é
-      # construída, com um aviso.
+      # construída, com um aviso. O job só falha aqui com argumento fora do formato ou
+      # com a marca local que não pôde ser dada à imagem conferida.
       - name: somar as entradas
         id: sum
         if: steps.inputs.outputs.reuse == 'true'
@@ -236,14 +237,23 @@ jobs:
           verdict="$("$RUNNER_TEMP/build-image/scripts/reuse-image.sh" \
             "$IMAGE" "$TAG" "$SUM" "$GITHUB_REPOSITORY" "$SIGNER_REPOSITORY" "$GITHUB_REF" 2>"$errors")" || { cat "$errors"; exit 1; }
           cat "$errors"
-          [[ "$verdict" == hit || "$verdict" == miss ]] || { echo "::error::veredito da busca ilegível"; exit 1; }
+          [[ "$verdict" == miss || "$verdict" =~ ^hit\ sha256:[0-9a-f]{64}$ ]] || { echo "::error::veredito da busca ilegível"; exit 1; }
           if grep -q '^reuse-image: a busca falhou por outro motivo$' "$errors"; then
             echo "Aviso: a busca da imagem de entradas iguais falhou por outro motivo que não a ausência dela; a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
           fi
           if grep -q '^reuse-image: recusada: ' "$errors"; then
             echo "Aviso: a imagem sob in-$SUM foi recusada ($(grep -m 1 '^reuse-image: recusada: ' "$errors" | sed 's/^reuse-image: recusada: //')); a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
           fi
-          echo "hit=$([ "$verdict" = hit ] && echo true || echo false)" >>"$GITHUB_OUTPUT"
+          # As linhas que o script escreve começam com reuse-image:; as das ferramentas,
+          # com "| ". O motivo da recusa no resumo vem sempre do script.
+          if [ "$verdict" = miss ]; then
+            echo "hit=false" >>"$GITHUB_OUTPUT"
+          else
+            {
+              echo "hit=true"
+              echo "verified=${verdict#hit }"
+            } >>"$GITHUB_OUTPUT"
+          fi
 
       - name: construir
         if: steps.reuse.outputs.hit != 'true'
@@ -292,12 +302,26 @@ jobs:
         env:
           REUSE: ${{ steps.inputs.outputs.reuse }}
           HIT: ${{ steps.reuse.outputs.hit }}
+          VERIFIED: ${{ steps.reuse.outputs.verified }}
           SUM: ${{ steps.sum.outputs.sum }}
         run: |
           docker push "$IMAGE:$TAG"
-          digest="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$TAG" | grep -F "$IMAGE@" | head -n 1)"
-          digest="${digest##*@}"
+          digests="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$TAG")"
+          digest=""
+          while IFS= read -r line; do
+            case "$line" in
+              "$IMAGE@"*)
+                digest="${line#"$IMAGE@"}"
+                break
+                ;;
+            esac
+          done <<<"$digests"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::não foi possível ler o digest publicado"; exit 1; }
+          # A imagem reaproveitada só segue se o digest publicado é o que foi conferido.
+          if [ "$HIT" = true ] && [ "$digest" != "$VERIFIED" ]; then
+            echo "::error::o digest publicado ($digest) não é o da procedência conferida ($VERIFIED); a implantação não é pedida"
+            exit 1
+          fi
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
           if [ "$REUSE" != true ]; then
             echo "Publicada: $IMAGE@$digest" >>"$GITHUB_STEP_SUMMARY"

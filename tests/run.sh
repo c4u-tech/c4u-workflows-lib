@@ -414,27 +414,35 @@ same "$plain" "$(sum_of ././Dockerfile ././app)" "./ repetido na frente não mud
 echo "== reuse-image"
 reuse_image="$root/scripts/reuse-image.sh"
 mkdir -p "$tmp/dockerbin"
-# docker de mentira. O pull imprime PULL_OUTPUT (ou "pulled <ref>") e falha com
-# PULL_ERROR. O inspect devolve, pela fórmula pedida, a etiqueta da soma (LABEL, ou a
-# soma da própria marca in-<soma>) ou os digests do repositório (REPO_DIGESTS, ou um
-# digest da imagem e outro de um nome vizinho).
+# docker e gh de mentira, que anotam cada chamada, na ordem, em $FIXTURES/calls.
+# docker: o pull anota a referência em $FIXTURES/pulled, imprime PULL_OUTPUT (ou
+# "pulled <ref>") e falha com PULL_ERROR. O inspect devolve, pela fórmula pedida, o ID
+# (IMAGE_ID), a etiqueta da soma (LABEL, ou a soma da marca puxada; falha com
+# LABEL_FAIL) ou os digests do repositório (REPO_DIGESTS, ou um digest de um nome
+# vizinho e um da imagem).
+image_id="sha256:$(printf 'e%.0s' $(seq 64))"
 cat >"$tmp/dockerbin/docker" <<'MOCK'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >>"$FIXTURES/docker-calls"
-ref="${!#}"
+printf 'docker %s\n' "$*" >>"$FIXTURES/calls"
+pulled="$(cat "$FIXTURES/pulled" 2>/dev/null)"
 case "$1" in
   pull)
+    printf '%s' "$2" >"$FIXTURES/pulled"
     if [ -n "${PULL_ERROR:-}" ]; then printf '%s\n' "$PULL_ERROR" >&2; exit 1; fi
     printf '%s\n' "${PULL_OUTPUT:-pulled $2}"
     ;;
   inspect)
     case "$*" in
-      *Labels*) printf '%s\n' "${LABEL-${ref##*:in-}}" ;;
+      *'{{.Id}}'*) printf '%s\n' "${IMAGE_ID-sha256:$(printf 'e%.0s' $(seq 64))}" ;;
+      *Labels*)
+        if [ -n "${LABEL_FAIL:-}" ]; then echo "inspect falhou" >&2; exit 1; fi
+        printf '%s\n' "${LABEL-${pulled##*:in-}}"
+        ;;
       *RepoDigests*)
         if [ -n "${REPO_DIGESTS+x}" ]; then
           [ -n "$REPO_DIGESTS" ] && printf '%s\n' "$REPO_DIGESTS"
         else
-          printf '%s\n' "${ref%%:in-*}-other@sha256:$(printf 'c%.0s' $(seq 64))" "${ref%%:in-*}@sha256:$(printf 'b%.0s' $(seq 64))"
+          printf '%s\n' "${pulled%%:in-*}-other@sha256:$(printf 'c%.0s' $(seq 64))" "${pulled%%:in-*}@sha256:$(printf 'b%.0s' $(seq 64))"
         fi
         ;;
     esac
@@ -444,11 +452,15 @@ case "$1" in
     ;;
 esac
 MOCK
-# gh de mentira: guarda os argumentos, um por linha, em $FIXTURES/gh-args; imprime
-# GH_OUTPUT e falha com GH_FAIL.
+# gh: também guarda os argumentos, um por linha, em $FIXTURES/gh-args; imprime
+# GH_OUTPUT, falha com GH_FAIL, demora GH_SLEEP segundos e, com GH_MISSING, sai 127
+# como um comando que não existe.
 cat >"$tmp/dockerbin/gh" <<'MOCK'
 #!/usr/bin/env bash
+[ -n "${GH_MISSING:-}" ] && { echo "gh: command not found" >&2; exit 127; }
+printf 'gh %s\n' "$*" >>"$FIXTURES/calls"
 printf '%s\n' "$@" >"$FIXTURES/gh-args"
+[ -n "${GH_SLEEP:-}" ] && /bin/sleep "$GH_SLEEP"
 [ -n "${GH_OUTPUT:-}" ] && printf '%s\n' "$GH_OUTPUT"
 [ -n "${GH_FAIL:-}" ] && exit 1
 exit 0
@@ -459,8 +471,10 @@ hex="$(printf 'a%.0s' $(seq 64))"
 pulled_digest="sha256:$(printf 'b%.0s' $(seq 64))"
 # O repositório que chama, o repositório deste workflow e o ref da execução.
 ctx=(example-org/example example-org/workflows refs/heads/stg)
+id_format='{{.Id}}'
 label_format='{{index .Config.Labels "tech.coding4u.input-sum"}}'
 digests_format='{{range .RepoDigests}}{{println .}}{{end}}'
+signer=example-org/workflows/.github/workflows/build-image.yml
 # Roda o script com o docker e o gh de mentira na frente; stdout e stderr ficam em
 # arquivos.
 reuse() {
@@ -497,56 +511,71 @@ stderr_lacks() {
     failures=$((failures + 1))
   else echo "ok: stderr não diz '$1'"; fi
 }
-# Nenhuma linha da saída de erro vira comando do workflow quando o job a imprime.
+# Nenhuma linha da saída de erro vira comando do workflow quando o job a imprime. O
+# runner corta linhas também num \r sozinho e tira do começo qualquer espaço, inclusive
+# o não separável: a conferência corta e tira do mesmo jeito.
 stderr_inert() {
-  if grep -qE '^[[:space:]]*::|##\[' "$tmp/reuse.err"; then
+  if grep -qE '^::|##\[' <<<"$(tr '\r' '\n' <"$tmp/reuse.err" | sed $'s/^[[:space:]\xc2\xa0]*//')"; then
     echo "FALHOU: $1: a saída de erro traz um comando do workflow"
     sed 's/^/    /' "$tmp/reuse.err"
     failures=$((failures + 1))
   else echo "ok: $1"; fi
 }
 calls_are() {
-  if [ "$(cat "$tmp/fixtures/docker-calls" 2>/dev/null)" = "$1" ]; then echo "ok: $2"; else
-    echo "FALHOU: $2; chamadas: $(cat "$tmp/fixtures/docker-calls" 2>/dev/null)"
+  if [ "$(cat "$tmp/fixtures/calls" 2>/dev/null)" = "$1" ]; then echo "ok: $2"; else
+    echo "FALHOU: $2; chamadas: $(cat "$tmp/fixtures/calls" 2>/dev/null)"
     failures=$((failures + 1))
   fi
 }
 gh_not_called() {
-  if [ -e "$tmp/fixtures/gh-args" ]; then
+  if grep -q '^gh ' "$tmp/fixtures/calls" 2>/dev/null; then
     echo "FALHOU: $1"
     failures=$((failures + 1))
   else echo "ok: $1"; fi
 }
 no_tag() {
-  if grep -q '^tag ' "$tmp/fixtures/docker-calls" 2>/dev/null; then
+  if grep -q '^docker tag ' "$tmp/fixtures/calls" 2>/dev/null; then
     echo "FALHOU: $1"
     failures=$((failures + 1))
   else echo "ok: $1"; fi
 }
+gh_args_are() {
+  if [ "$(cat "$tmp/fixtures/gh-args" 2>/dev/null)" = "$1" ]; then echo "ok: $2"; else
+    echo "FALHOU: $2; argumentos do gh: $(cat "$tmp/fixtures/gh-args" 2>/dev/null)"
+    failures=$((failures + 1))
+  fi
+}
+gh_args_for() {
+  printf '%s\n' attestation verify "oci://$img@$1" --repo example-org/example \
+    --signer-workflow "$signer" --source-ref "$2" --limit 100
+}
 
 fixtures
 reuse_check 0 "acha, etiqueta igual e procedência aceita: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
-stdout_is hit
-calls_are "pull $img:in-$hex
-inspect --format $label_format $img:in-$hex
-inspect --format $digests_format $img:in-$hex
-tag $img:in-$hex $img:v1" "acha: pull, etiqueta, digest e tag, com os argumentos exatos"
-want_gh="attestation
-verify
-oci://$img@$pulled_digest
---repo
-example-org/example
---signer-workflow
-example-org/workflows/.github/workflows/build-image.yml
---source-ref
-refs/heads/stg"
-if [ "$(cat "$tmp/fixtures/gh-args" 2>/dev/null)" = "$want_gh" ]; then
-  echo "ok: o gh confere por digest, com o repositório, o workflow que assina e o ref"
-else
-  echo "FALHOU: argumentos do gh: $(cat "$tmp/fixtures/gh-args" 2>/dev/null)"
-  failures=$((failures + 1))
-fi
+stdout_is "hit $pulled_digest"
+calls_are "docker pull $img:in-$hex
+docker inspect --format $id_format $img:in-$hex
+docker inspect --format $label_format $image_id
+docker inspect --format $digests_format $image_id
+gh $(gh_args_for "$pulled_digest" refs/heads/stg | paste -sd ' ' -)
+docker tag $image_id $img:v1" "acha: pull, ID, etiqueta e digest pelo ID, gh, e só então tag pelo ID"
+gh_args_are "$(gh_args_for "$pulled_digest" refs/heads/stg)" "o gh confere por digest, com o repositório, o workflow que assina, o ref e o limite"
+stderr_has "reuse-image: procedência conferida: $img@$pulled_digest"
 stderr_lacks "reuse-image: recusada"
+
+fixtures
+REPO_DIGESTS="$img@sha256:$(printf '1%.0s' $(seq 64))
+$img@sha256:$(printf '2%.0s' $(seq 64))" reuse_check 0 "dois digests da imagem: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is "hit sha256:$(printf '1%.0s' $(seq 64))"
+gh_args_are "$(gh_args_for "sha256:$(printf '1%.0s' $(seq 64))" refs/heads/stg)" "dois digests: confere o primeiro da imagem"
+
+# Nome de ramo e de etiqueta podem ter @ # = , e letras acentuadas: o ref segue como é.
+for odd_ref in 'refs/heads/feat/#1' 'refs/tags/pkg@1.2.3' 'refs/pull/1/merge' 'refs/heads/ação=1,2' 'refs/heads/a b'; do
+  fixtures
+  reuse_check 0 "ref $odd_ref: sai com zero" "$img" v1 "$hex" example-org/example example-org/workflows "$odd_ref"
+  stdout_is "hit $pulled_digest"
+  gh_args_are "$(gh_args_for "$pulled_digest" "$odd_ref")" "ref $odd_ref chega ao gh como é"
+done
 
 fixtures
 LABEL="$(printf 'd%.0s' $(seq 64))" reuse_check 0 "etiqueta de outra soma: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
@@ -563,15 +592,42 @@ gh_not_called "sem etiqueta: o gh nem é chamado"
 no_tag "sem etiqueta: tag nunca é chamado"
 
 fixtures
+LABEL_FAIL=1 reuse_check 0 "a leitura da etiqueta falha: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: recusada: a etiqueta tech.coding4u.input-sum não é a soma buscada"
+gh_not_called "leitura da etiqueta falha: o gh nem é chamado"
+
+fixtures
+IMAGE_ID="" reuse_check 0 "a imagem puxada não tem ID legível: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: recusada: a imagem achada não se deixa ler"
+gh_not_called "sem ID: o gh nem é chamado"
+no_tag "sem ID: tag nunca é chamado"
+
+fixtures
 GH_FAIL=1 GH_OUTPUT="Error: verifying with issuer: no matching attestations" reuse_check 0 "procedência recusada: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
 stderr_has "reuse-image: recusada: a atestação de procedência não foi aceita"
-stderr_has "no matching attestations"
+stderr_has "| Error: verifying with issuer: no matching attestations"
 no_tag "procedência recusada: tag nunca é chamado"
 
 fixtures
+GH_MISSING=1 reuse_check 0 "sem gh: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: recusada: a atestação de procedência não foi aceita"
+no_tag "sem gh: tag nunca é chamado"
+
+fixtures
+GH_SLEEP=5 REUSE_IMAGE_GH_TIMEOUT=1 reuse_check 0 "gh que não responde no prazo: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: recusada: a atestação de procedência não foi aceita"
+no_tag "gh sem resposta: tag nunca é chamado"
+REUSE_IMAGE_GH_TIMEOUT=0 reuse_check 2 "recusa prazo do gh zero" "$img" v1 "$hex" "${ctx[@]}"
+REUSE_IMAGE_GH_TIMEOUT=x reuse_check 2 "recusa prazo do gh que não é número" "$img" v1 "$hex" "${ctx[@]}"
+
+fixtures
 GH_OUTPUT="Loaded 1 attestation from GitHub API" reuse_check 0 "a saída do gh não chega à saída padrão" "$img" v1 "$hex" "${ctx[@]}"
-stdout_is hit
+stdout_is "hit $pulled_digest"
 
 fixtures
 REPO_DIGESTS="" reuse_check 0 "imagem sem digest: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
@@ -595,8 +651,7 @@ PULL_ERROR="Error response from daemon: manifest unknown" reuse_check 0 "não ac
 stdout_is miss
 stderr_lacks "reuse-image:"
 stderr_has "manifest unknown"
-calls_are "pull $img:in-$hex" "não acha: tag nunca é chamado"
-gh_not_called "não acha: o gh nem é chamado"
+calls_are "docker pull $img:in-$hex" "não acha: tag e gh nunca são chamados"
 
 fixtures
 PULL_ERROR="Error: Image NOT FOUND" reuse_check 0 "não acha (not found, em maiúsculas)" "$img" v1 "$hex" "${ctx[@]}"
@@ -608,23 +663,35 @@ PULL_ERROR="unauthorized: denied" reuse_check 0 "falha por outro motivo: sai com
 stdout_is miss
 stderr_has "reuse-image: a busca falhou por outro motivo"
 stderr_has "unauthorized: denied"
-calls_are "pull $img:in-$hex" "outro motivo: tag nunca é chamado"
+calls_are "docker pull $img:in-$hex" "outro motivo: tag e gh nunca são chamados"
 
-# O que as ferramentas imprimem chega ao registro do job: uma linha que começa com ::
-# (ou traz ##[) seria lida como comando do workflow, e é desarmada.
+# O que as ferramentas imprimem chega ao registro do job. Cada linha delas ganha "| "
+# na frente, depois de o \r virar quebra de linha, e o ##[ é desfeito: nenhuma vira
+# comando do workflow, nem se passa por uma linha do próprio script.
 fixtures
-PULL_ERROR=$'unauthorized\n::error::plantado\n  ::add-mask::x\n##[warning]velho' reuse_check 0 "erro do pull com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
+PULL_ERROR=$'unauthorized\n::error::plantado\n  ::add-mask::x\nok ##[warning]velho\ntexto\r::error::depois do cr\n\xc2\xa0::error::nbsp' reuse_check 0 "erro do pull com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
 stderr_inert "o erro do pull é desarmado"
-stderr_has "error::plantado"
+stderr_has "| ::error::plantado"
+stderr_has "| ::error::depois do cr"
 fixtures
-PULL_OUTPUT="::warning::do pull" reuse_check 0 "saída do pull com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
-stdout_is hit
+PULL_OUTPUT=$'::warning::do pull\nreuse-image: recusada: falsa' reuse_check 0 "saída do pull com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is "hit $pulled_digest"
 stderr_inert "a saída do pull é desarmada"
+if grep -q '^reuse-image: recusada: ' "$tmp/reuse.err"; then
+  echo "FALHOU: a saída do pull se passou por uma linha do script"
+  failures=$((failures + 1))
+else echo "ok: a saída do pull não se passa por uma linha do script"; fi
 fixtures
-GH_FAIL=1 GH_OUTPUT="::error::do gh" reuse_check 0 "saída do gh com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
+GH_FAIL=1 GH_OUTPUT=$'::error::do gh\rreuse-image: recusada: falsa' reuse_check 0 "saída do gh com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
 stderr_inert "a saída do gh é desarmada"
+if [ "$(grep -c '^reuse-image: recusada: ' "$tmp/reuse.err")" = 1 ] && grep -q '^reuse-image: recusada: a atestação' "$tmp/reuse.err"; then
+  echo "ok: só o script escreve a linha de recusa"
+else
+  echo "FALHOU: a saída do gh se passou por uma linha de recusa"
+  failures=$((failures + 1))
+fi
 
 fixtures
 TAG_FAIL=1 reuse_check 1 "tag que falha depois de tudo conferido: sai com erro" "$img" v1 "$hex" "${ctx[@]}"
@@ -645,14 +712,13 @@ reuse_check 2 "recusa repositório que chama com opção" "$img" v1 "$hex" -x/y 
 reuse_check 2 "recusa repositório do workflow com caminho a mais" "$img" v1 "$hex" example-org/example example-org/workflows/x refs/heads/stg
 reuse_check 2 "recusa repositório do workflow vazio" "$img" v1 "$hex" example-org/example "" refs/heads/stg
 reuse_check 2 "recusa ref sem refs/" "$img" v1 "$hex" example-org/example example-org/workflows stg
-reuse_check 2 "recusa ref com espaço" "$img" v1 "$hex" example-org/example example-org/workflows "refs/heads/a b"
-reuse_check 2 "recusa ref com .." "$img" v1 "$hex" example-org/example example-org/workflows refs/heads/../x
 reuse_check 2 "recusa ref com quebra de linha" "$img" v1 "$hex" example-org/example example-org/workflows $'refs/heads/a\nb'
+reuse_check 2 "recusa ref com \\r" "$img" v1 "$hex" example-org/example example-org/workflows $'refs/heads/a\rb'
+reuse_check 2 "recusa ref com tabulação" "$img" v1 "$hex" example-org/example example-org/workflows $'refs/heads/a\tb'
 stderr_has "reuse-image:"
 fixtures
 reuse_check 2 "recusa argumento ruim" "$img" "-x" "$hex" "${ctx[@]}"
-calls_are "" "argumento ruim: o docker nem é chamado"
-gh_not_called "argumento ruim: o gh nem é chamado"
+calls_are "" "argumento ruim: o docker e o gh nem são chamados"
 if ls "$tmp"/pull.err "${TMPDIR:-/tmp}"/pull.err >/dev/null 2>&1; then
   echo "FALHOU: sobrou pull.err"
   failures=$((failures + 1))

@@ -10,7 +10,7 @@ serviço segue o padrão de observabilidade.
 | Passo | O que faz |
 | :--- | :--- |
 | Conferir o Dockerfile | Toda imagem trazida de um registro vem por digest (`@sha256:`): em `FROM`, em `COPY --from`, em `RUN --mount` e na linha `# syntax=` |
-| Reaproveitar | Só com `reuse_paths` e `push`: soma o conteúdo de que a imagem é feita e, se já há uma imagem publicada com essa soma, construída e atestada por este workflow no mesmo ramo, usa-a no lugar da construção. Ver [Reaproveitar a imagem](#reaproveitar-a-imagem) |
+| Reaproveitar | Só com `reuse_paths` e `push`: soma o conteúdo de que a imagem é feita e, se já há uma imagem publicada com essa soma, construída e atestada por este workflow no mesmo ref, usa-a no lugar da construção. Ver [Reaproveitar a imagem](#reaproveitar-a-imagem) |
 | Construir | `docker build`, com os argumentos de quem chama. O commit de origem é gravado na etiqueta `org.opencontainers.image.revision` pelo workflow: o Dockerfile não precisa colaborar |
 | Conferir a imagem | O usuário declarado é um número, e não é zero |
 | Varrer | Também a imagem reaproveitada. Vulnerabilidades conhecidas, com o grype baixado por soma fixada. Falha em vulnerabilidade crítica que já tem correção |
@@ -42,7 +42,6 @@ jobs:
       contents: read
       packages: write
       id-token: write
-      attestations: write
     uses: c4u-tech/c4u-workflows-lib/.github/workflows/build-image.yml@<commit> # v1.0.0
     with:
       context: services/api
@@ -57,7 +56,8 @@ jobs:
 
 Um job por serviço. A chamada é fixada por commit, com a versão no comentário, e o
 Dependabot do produto (ecossistema `github-actions`) abre o PR quando sai versão nova.
-O `attestations: write` só é usado com `reuse_paths`; sem ela, pode ficar de fora.
+Com `reuse_paths`, o job dá também `attestations: write`: ver
+[Reaproveitar a imagem](#reaproveitar-a-imagem).
 
 ### Ramos
 
@@ -99,6 +99,11 @@ workflow soma o Dockerfile, os arquivos rastreados dos caminhos listados, o `con
 os `build_args`, e procura no registro a marca `in-<soma>`.
 
 ```yaml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     with:
       context: services/api
       reuse_paths: |
@@ -120,38 +125,59 @@ os `build_args`, e procura no registro a marca `in-<soma>`.
   imagem reaproveitada guarda a etiqueta da execução que a construiu.
 - **Duas marcas.** `<tag>` é a que a implantação conhece. `in-<soma>` guarda a imagem
   das entradas: quando a busca acha, a imagem achada recebe também a `<tag>` e é
-  publicada de novo sob ela; quando não acha, o workflow constrói como sempre e publica
-  as duas. `in-` seguido de 64 dígitos hexadecimais é reservado: com `reuse_paths`, uma `tag` desse
+  publicada de novo sob ela; quando não acha ou recusa, o workflow constrói como sempre,
+  publica a `<tag>` e, se a atestação da imagem nova dá certo, também a `in-<soma>`.
+  `in-` seguido de 64 dígitos hexadecimais é reservado: com `reuse_paths`, uma `tag` desse
   formato é recusada; sem `reuse_paths`, o workflow não confere, e quem chama não deve
   publicar uma `tag` assim.
 - **O que é conferido antes de reaproveitar.** A imagem achada sob `in-<soma>` só é
   usada se as duas coisas valem: a etiqueta `tech.coding4u.input-sum` dela é a soma
   buscada; e o digest dela tem uma atestação de procedência assinada por este
-  workflow, feita no mesmo repositório e no mesmo ramo da execução atual. A conferência
-  é feita com `gh attestation verify`, sobre o digest, e não sobre a marca. Qualquer
-  recusa, inclusive uma falha da própria conferência, quer dizer construir: o job não
-  falha por isso, e o resumo diz qual conferência recusou a imagem.
+  workflow, feita no mesmo repositório e no mesmo ref da execução atual (o
+  `GITHUB_REF`, como `refs/heads/stg`). A conferência é feita com
+  `gh attestation verify`, sobre o digest, e não sobre a marca. Qualquer recusa,
+  inclusive uma falha da própria conferência ou um `gh` que não responde em dois
+  minutos, quer dizer construir: o job não falha por isso, e
+  o resumo diz qual conferência recusou a imagem. O job falha, sim, com argumento fora
+  do formato, com uma marca local que não pôde ser dada à imagem conferida e com um
+  digest publicado diferente do conferido: uma imagem que não é a conferida nunca vai
+  para a implantação.
+- **Mesmo ref, e não só mesmo ramo.** Quem chama em push num ramo reaproveita o que
+  foi feito nesse ramo. Quem chama em push de etiqueta (`refs/tags/v1.2.3`) nunca
+  reaproveita: cada etiqueta é um ref diferente.
 - **A imagem reaproveitada é conferida e varrida** como uma nova. Uma imagem publicada
   há semanas pode ter ganhado vulnerabilidade conhecida desde então.
 - **`in-<soma>` continua sendo uma marca mutável no pacote do produto**, mas uma imagem
   posta nela por outro caminho é recusada: sem a atestação deste workflow, do mesmo
-  repositório e do mesmo ramo, ela não passa; e uma imagem atestada de verdade, mas
+  repositório e do mesmo ref, ela não passa; e uma imagem atestada de verdade, mas
   feita de outras entradas, não tem a etiqueta da soma buscada. O que sobra:
   - quem pode rodar este workflow com `push` ligado no ramo que implanta já escolhe o
-    que vai para o ar, com ou sem reaproveitamento. Um pull request nunca roda com
-    `push` ligado;
+    que vai para o ar, com ou sem reaproveitamento. Um pull request roda sob
+    `refs/pull/<n>/merge`, então o que ele atesta não é aceito no ramo;
+  - um chamador que expõe entradas de `workflow_dispatch` que chegam a `image`,
+    `context` ou `build_args` deixa quem pode disparar o workflow escolhê-las no ref
+    que implanta;
+  - rodar de novo uma execução antiga no ref que implanta constrói e implanta de novo
+    um commit antigo, já revisado. Isso já era assim antes do reaproveitamento;
+  - podem existir duas imagens legítimas com a mesma soma (por exemplo, depois de o
+    serviço de atestações ficar fora do ar), e a `in-<soma>` pode voltar a apontar para
+    a mais velha: mesmas entradas, talvez camadas mais velhas que não se reproduzem, e
+    ainda assim varrida;
   - um runner próprio (`runner`) é de confiança para o que constrói: a atestação diz
     onde e por qual workflow a imagem foi feita, e não que a máquina era honesta;
   - a conferência depende do serviço de atestações do GitHub. Fora do ar, a imagem é
-    construída, e não reaproveitada.
+    construída, e não reaproveitada;
+  - um repositório público assina na instância pública do Sigstore, que publica num
+    registro de transparência público o repositório, o workflow, o ref e o digest.
 - **O que é preciso.** O job que chama dá `attestations: write`, além das permissões de
   sempre. As atestações de artefato existem em repositório público em todos os planos
   atuais, e em repositório privado ou interno só no GitHub Enterprise Cloud. Num
   repositório privado fora desse plano, deixe `reuse_paths` vazia. Se ela estiver
   preenchida ali, a imagem é construída e publicada sob a `<tag>`, a atestação falha
   depois da publicação e o job segue, com um aviso, para a implantação; a marca
-  `in-<soma>` não é publicada, e cada execução constrói de novo. O runner precisa do
-  `gh`, que os runners do GitHub já têm.
+  `in-<soma>` não é publicada, e cada execução constrói de novo. O runner precisa de
+  um `gh` recente, que aceite `--signer-workflow`, `--source-ref` e `--limit` em
+  `gh attestation verify`, e do `timeout`. Os runners do GitHub têm os dois.
 - **Imagens publicadas antes desta versão** não têm atestação nem etiqueta: a primeira
   execução depois da atualização constrói de novo, e daí em diante reaproveita.
 - **Refazer sem mudar os arquivos.** Mude um argumento de construção (por exemplo
@@ -172,8 +198,9 @@ repositório e a essa permissão: dispara workflow, e não lê nem escreve conte
 
 ### O que o runner precisa ter
 
-Linux em `amd64`, com `docker`, `git`, `curl`, `node`, `tar` e `sha256sum`, e o `gh`
-com `reuse_paths`. Os runners do GitHub têm todos. A varredura usa um pacote fixado
+Linux em `amd64`, com `docker`, `git`, `curl`, `node`, `tar` e `sha256sum`; com
+`reuse_paths`, também o `timeout` e um `gh` recente, que aceite `--signer-workflow` e
+`--source-ref`. Os runners do GitHub têm todos. A varredura usa um pacote fixado
 por soma, que só existe aqui para `amd64`: noutra arquitetura o passo recusa, com o
 motivo.
 
