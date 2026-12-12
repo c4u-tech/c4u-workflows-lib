@@ -1,0 +1,13 @@
+name: ci
+
+on:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - id: project
+        uses: actions/x@v1
+        with:
+          id: falso

@@ -1,0 +1,10 @@
+name: ci
+
+on:
+  pull_request:
+
+jobs:
+  arquivos:
+    runs-on: ubuntu-latest
+  protecoes:
+    runs-on: ubuntu-latest

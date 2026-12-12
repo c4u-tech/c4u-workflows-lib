@@ -1,0 +1,2 @@
+# Marcadores de saída.
+reuse-image: recusada:

@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
       - run: tests/run.sh
-      - run: shellcheck scripts/*.sh tests/run.sh
+      - run: shellcheck scripts/*.sh tests/run.sh tests/check-identifiers.sh
 
   # O workflow inteiro sobre um Dockerfile bom, sem publicar e sem pedir implantação.
   # Não roda em PR vindo de fork: o GitHub não dá a um fork o token de identidade

@@ -1,0 +1,8 @@
+name: ci
+
+on:
+  workflow_call: {inputs: {caminho: {type: string}}}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest

@@ -1,0 +1,10 @@
+name: ci
+
+on:
+  pull_request:
+
+jobs:
+  arquivos:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ secrets['CHAVE_NOVA'] }} ${{ vars["VALOR_NOVO"] }}"

@@ -1,0 +1,11 @@
+name: ci
+
+on:
+  workflow_call:
+    inputs:
+      caminho_base:
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
