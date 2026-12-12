@@ -49,6 +49,10 @@ on:
         description: Runner do job. Um rótulo, ou uma lista JSON de rótulos
         type: string
         default: ubuntu-latest
+      profile:
+        description: "service: serviço com telemetria própria. static: contêiner que só serve arquivos, conferido pela saída padrão, sem coletor"
+        type: string
+        default: service
 
 jobs:
   check:
@@ -62,6 +66,7 @@ jobs:
       SERVICE_ENV: ${{ inputs.env }}
       COMPOSE_FILE_PATH: ${{ inputs.compose_file }}
       LOGIN: ${{ inputs.login }}
+      PROFILE: ${{ inputs.profile }}
       # Um nome por execução e por serviço: num runner persistente, duas execuções
       # não se cruzam, nem dois serviços da mesma execução. É conferido, com o
       # serviço, antes de qualquer uso.
@@ -79,6 +84,7 @@ jobs:
           [[ "$IMAGE" =~ ^[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9][a-z0-9._-]*)+@sha256:[0-9a-f]{64}$ ]] || refuse "image inválida: registro/dono/nome@sha256:<digest>"
           [[ "$SERVICE" =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ && ${#SERVICE} -le 63 ]] || refuse "service inválido: minúsculas, dígitos e hífen"
           [[ "$PORT" =~ ^[0-9]{1,5}$ && "$PORT" -ge 1 && "$PORT" -le 65535 ]] || refuse "port inválida"
+          [[ "$PROFILE" =~ ^(service|static)$ ]] || refuse "profile inválido: service ou static"
           [[ "$REQUEST_PATH" =~ ^/[A-Za-z0-9._~/-]*$ && "$REQUEST_PATH" != *..* ]] || refuse "request_path inválido: um caminho, sem consulta"
           # As variáveis que o padrão define são postas aqui, com valores de teste, e
           # não por quem chama.
@@ -165,13 +171,18 @@ jobs:
             docker pull --quiet "$IMAGE"
           fi
 
+      # A rede é do serviço e das dependências nos dois perfis; o coletor só a usa.
+      - name: criar a rede
+        run: docker network create "$NAME" >/dev/null
+
       # O coletor recebe OTLP por HTTP e grava um arquivo por sinal. A configuração
       # entra por cópia e os arquivos saem por cópia: nenhum diretório do runner é
       # montado em contêiner. O usuário 0 é só para escrever no volume, que nasce do
       # root; o coletor não é a peça conferida.
+      # No perfil static não há coletor: o serviço só serve arquivos.
       - name: subir o coletor
+        if: inputs.profile == 'service'
         run: |
-          docker network create "$NAME" >/dev/null
           docker volume create "$NAME" >/dev/null
           cat >"$RUNNER_TEMP/check-observability/collector.yaml" <<'CONFIG'
           receivers:
@@ -240,9 +251,13 @@ jobs:
             [ -z "$line" ] && continue
             args+=(--env "$line")
           done <<<"$SERVICE_ENV"
+          # O nginx do perfil static não escreve o texto das mensagens de partida.
+          quiet=()
+          [ "$PROFILE" = "static" ] && quiet=(--env NGINX_ENTRYPOINT_QUIET_LOGS=1)
           docker run --detach --name "$NAME-service" --network "$NAME" \
             --publish "127.0.0.1::$PORT" \
             "${args[@]}" \
+            "${quiet[@]}" \
             --env "PORT=$PORT" \
             --env "POD_NAME=$SERVICE-check" \
             --env "OTEL_SERVICE_NAME=$SERVICE" \
@@ -264,8 +279,21 @@ jobs:
           done
           code /healthz >"$out/healthz"
           code /readyz >"$out/readyz"
+          # No perfil static o primeiro pedido leva um traceparent gerado aqui, e o par
+          # fica em $out/traceparent: a conferência o procura no registro de pedidos.
+          trace_args=()
+          if [ "$PROFILE" = "static" ]; then
+            traceparent="00-$(openssl rand -hex 16)-$(openssl rand -hex 8)-01"
+            printf '%s\n' "$traceparent" >"$out/traceparent"
+            trace_args=(-H "traceparent: $traceparent")
+          fi
           for _ in 1 2 3; do
-            status="$(code "$REQUEST_PATH")"
+            if [ "${#trace_args[@]}" -gt 0 ]; then
+              status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${trace_args[@]}" "http://$address$REQUEST_PATH" || true)"
+              trace_args=()
+            else
+              status="$(code "$REQUEST_PATH")"
+            fi
             [[ "$status" =~ ^2[0-9][0-9]$ ]] || { echo "::error::$REQUEST_PATH respondeu $status"; exit 1; }
           done
 
@@ -275,7 +303,9 @@ jobs:
         if: always()
         run: |
           docker stop --time 90 "$NAME-service" >/dev/null || true
-          docker stop --time 30 "$NAME-collector" >/dev/null || true
+          if [ "$PROFILE" = "service" ]; then
+            docker stop --time 30 "$NAME-collector" >/dev/null || true
+          fi
 
       # Também quando um passo anterior falhou: é daqui que sai o que se mostra.
       - name: recolher a telemetria
@@ -285,8 +315,10 @@ jobs:
           mkdir -p "$out"
           docker logs "$NAME-service" >"$out/stdout.log" 2>"$out/stderr.log" || true
           # Um sinal que não chegou não tem arquivo: a conferência acusa a falta.
-          docker cp "$NAME-collector:/out/traces.jsonl" "$out/traces.jsonl" || true
-          docker cp "$NAME-collector:/out/metrics.jsonl" "$out/metrics.jsonl" || true
+          if [ "$PROFILE" = "service" ]; then
+            docker cp "$NAME-collector:/out/traces.jsonl" "$out/traces.jsonl" || true
+            docker cp "$NAME-collector:/out/metrics.jsonl" "$out/metrics.jsonl" || true
+          fi
 
       # Os valores são os que o passo "subir o serviço" injetou: um serviço que
       # escreve a própria identidade no código não passa.
@@ -295,7 +327,8 @@ jobs:
           NAMESPACE: ${{ steps.inputs.outputs.namespace }}
           VERSION: ${{ steps.inputs.outputs.version }}
         run: |
-          node "$RUNNER_TEMP/check-observability/scripts/check-telemetry.mjs" "$RUNNER_TEMP/check-observability/out" "$SERVICE" \
+          node "$RUNNER_TEMP/check-observability/scripts/check-telemetry.mjs" --profile="$PROFILE" \
+            "$RUNNER_TEMP/check-observability/out" "$SERVICE" \
             "service.namespace=$NAMESPACE" "service.version=$VERSION" \
             "service.instance.id=$SERVICE-check" "deployment.environment.name=test"
 
@@ -309,8 +342,10 @@ jobs:
           tail -n 50 "$RUNNER_TEMP/check-observability/out/stderr.log" 2>/dev/null || true
           echo "== o que foi recolhido"
           wc -c "$RUNNER_TEMP/check-observability/out"/* 2>/dev/null || true
-          echo "== coletor"
-          docker logs --tail 50 "$NAME-collector" 2>&1 || true
+          if [ "$PROFILE" = "service" ]; then
+            echo "== coletor"
+            docker logs --tail 50 "$NAME-collector" 2>&1 || true
+          fi
 
       - name: derrubar tudo
         if: always()
