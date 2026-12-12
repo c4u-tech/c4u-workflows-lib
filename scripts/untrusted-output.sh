@@ -11,7 +11,9 @@
 # A saída de erro do comando é juntada à padrão, e as duas passam por um filtro: o \r
 # vira o texto \r (o runner quebra a linha também nele), e o ##[ vira #\u0023[ (o log do
 # job formata ##[group], ##[error] e outros mesmo com os comandos parados). Toda linha
-# sai terminada, e a retomada nunca fica grudada no fim da última.
+# sai terminada, e a retomada nunca fica grudada no fim da última. Cada linha sai assim
+# que chega, sem esperar o fim do comando. Um byte NUL só faz perder texto: o bash 5 o
+# descarta, e o 3.2 do macOS corta a linha nele; nenhum junta nem parte linhas.
 set -uo pipefail
 
 if [ "$#" -eq 0 ]; then
@@ -25,23 +27,32 @@ if ! [[ "$token" =~ ^[0-9a-f]{32}$ ]]; then
   exit 2
 fi
 
+# O filtro é do próprio bash: o read lê do pipe sem guardar, e cada linha sai assim que
+# chega (o mawk, awk padrão do Ubuntu, guarda a entrada mesmo com fflush). A troca é
+# feita em bytes (LC_ALL=C) e por corte, com ${%%} e ${#}, sem ${//}: a substituição do
+# bash 5.2 trata & e barra de um jeito que o 3.2 do macOS não trata. Numa função, a
+# mensagem do bash quando o comando morre por sinal fica curta.
+swap() {
+  local text="$1" from="$2" to="$3" out=""
+  while [[ "$text" == *"$from"* ]]; do
+    out+="${text%%"$from"*}$to"
+    text="${text#*"$from"}"
+  done
+  swapped="$out$text"
+}
+
+neutralize() {
+  local LC_ALL=C line swapped cr=$'\r'
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%"$cr"}"
+    swap "$line" "$cr" '\r'
+    swap "$swapped" '##[' '#\u0023['
+    printf '%s\n' "$swapped"
+  done
+}
+
 printf '::stop-commands::%s\n' "$token"
-# Em bytes (LC_ALL=C), com index e substr em vez de gsub: o mesmo resultado no awk do
-# macOS, no mawk e no gawk, sem depender de como cada um trata a barra na substituição.
-"$@" 2>&1 | LC_ALL=C awk '
-  function swap(text, from, to,    out, at) {
-    out = ""
-    while ((at = index(text, from)) > 0) {
-      out = out substr(text, 1, at - 1) to
-      text = substr(text, at + length(from))
-    }
-    return out text
-  }
-  {
-    sub(/\r$/, "")
-    print swap(swap($0, "\r", "\\r"), "##[", "#\\u0023[")
-  }
-'
+"$@" 2>&1 | neutralize
 status="${PIPESTATUS[0]}"
 printf '::%s::\n' "$token"
 exit "$status"

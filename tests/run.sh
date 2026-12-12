@@ -319,6 +319,48 @@ if [ "$(wc -l <"$tmp/log" | tr -d ' ')" -ne 2 ]; then
 fi
 expect 2 "sem comando" "$untrusted_output"
 said 'uso:'
+# A marca não chega ao comando: nem no ambiente, nem nos argumentos dele e do processo
+# que o roda. A conferência --wrapped acusa a marca no meio da saída.
+cat >"$tmp/show-process" <<'SHOW'
+#!/usr/bin/env bash
+env
+printf 'argumento: %s\n' "$0" "$@"
+ps -ww -o args= -p "$$" -p "$PPID" 2>/dev/null || true
+SHOW
+chmod +x "$tmp/show-process"
+expect 0 "a marca não chega ao comando" "$untrusted_output" "$tmp/show-process" um dois
+no_commands --wrapped
+said 'argumento: um'
+# Cada linha sai quando chega, e não no fim do comando: o comando escreve a primeira
+# linha e espera o arquivo release, que só é criado depois de a linha aparecer na saída.
+cat >"$tmp/two-lines" <<'TWO'
+#!/usr/bin/env bash
+echo primeira
+while [ ! -e "$1" ]; do /bin/sleep 0.1; done
+echo segunda
+TWO
+chmod +x "$tmp/two-lines"
+rm -f "$tmp/release"
+"$untrusted_output" "$tmp/two-lines" "$tmp/release" >"$tmp/log" 2>&1 &
+streamer=$!
+streamed=false
+for _ in $(seq 1 50); do
+  if grep -q '^primeira$' "$tmp/log"; then
+    streamed=true
+    break
+  fi
+  /bin/sleep 0.1
+done
+touch "$tmp/release"
+wait "$streamer"
+if [ "$streamed" = "true" ] && grep -q '^segunda$' "$tmp/log"; then
+  echo "ok: a saída sai linha a linha"
+else
+  echo "FALHOU: a primeira linha só apareceu no fim do comando"
+  sed 's/^/    /' "$tmp/log"
+  failures=$((failures + 1))
+fi
+no_commands --wrapped
 
 echo "== install-grype"
 # A soma fixada é a do pacote amd64: noutra arquitetura, recusa antes de baixar.
