@@ -160,10 +160,11 @@ O runner precisa de `docker`, `git`, `curl` e `node`, e de `docker compose` quan
 `compose_file`. Nenhum diretório do runner é montado em contêiner.
 
 O script também roda à mão, sobre um diretório com `traces.jsonl`, `metrics.jsonl`,
-`stdout.log`, `healthz` e `readyz`:
+`stdout.log`, `healthz` e `readyz`. Com `--profile=static`, o diretório tem `stdout.log`,
+`healthz`, `readyz` e `traceparent`, e o script não lê `traces.jsonl` nem `metrics.jsonl`:
 
 ```bash
-node scripts/check-telemetry.mjs <diretório> <service.name esperado> [atributo=valor ...]
+node scripts/check-telemetry.mjs [--profile=service|static] <diretório> <service.name esperado> [atributo=valor ...]
 ```
 
 ## Desenvolver

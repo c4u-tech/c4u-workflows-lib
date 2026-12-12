@@ -271,7 +271,11 @@ jobs:
           out="$RUNNER_TEMP/check-observability/out"
           address="$(docker port "$NAME-service" "$PORT/tcp" | head -n 1)"
           [[ "$address" =~ ^127\.0\.0\.1:[0-9]+$ ]] || { echo "::error::o serviço não publicou a porta $PORT"; exit 1; }
-          code() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://$address$1" || true; }
+          code() {
+            local path="$1"
+            shift
+            curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$@" "http://$address$path" || true
+          }
           # Até um minuto para o serviço ficar pronto. O que vale é a última resposta.
           for _ in $(seq 1 30); do
             [ "$(code /readyz)" = "200" ] && break
@@ -283,17 +287,13 @@ jobs:
           # fica em $out/traceparent: a conferência o procura no registro de pedidos.
           trace_args=()
           if [ "$PROFILE" = "static" ]; then
-            traceparent="00-$(openssl rand -hex 16)-$(openssl rand -hex 8)-01"
+            traceparent="$(node -e 'const c = require("crypto"); console.log("00-" + c.randomBytes(16).toString("hex") + "-" + c.randomBytes(8).toString("hex") + "-01")')"
             printf '%s\n' "$traceparent" >"$out/traceparent"
             trace_args=(-H "traceparent: $traceparent")
           fi
           for _ in 1 2 3; do
-            if [ "${#trace_args[@]}" -gt 0 ]; then
-              status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${trace_args[@]}" "http://$address$REQUEST_PATH" || true)"
-              trace_args=()
-            else
-              status="$(code "$REQUEST_PATH")"
-            fi
+            status="$(code "$REQUEST_PATH" "${trace_args[@]}")"
+            trace_args=()
             [[ "$status" =~ ^2[0-9][0-9]$ ]] || { echo "::error::$REQUEST_PATH respondeu $status"; exit 1; }
           done
 
