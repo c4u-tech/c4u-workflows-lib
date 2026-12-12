@@ -336,6 +336,39 @@ expect 2 "recusa caminho só com arquivo não rastreado" in_repo "$input_sum" Do
 said "untracked.txt"
 expect 2 "recusa Dockerfile que não existe" in_repo "$input_sum" Nada app
 said "Nada"
+# Magia de pathspec não vale: o argumento é um caminho literal.
+expect 2 "recusa pathspec com exclude por extenso" in_repo "$input_sum" Dockerfile app ':(exclude)app/b.txt'
+said "input-sum:"
+expect 2 "recusa pathspec com exclude abreviado" in_repo "$input_sum" Dockerfile ':!app/b.txt'
+expect 2 "trata o asterisco como literal" in_repo "$input_sum" Dockerfile 'ap*'
+said "ap*"
+
+# O Dockerfile conta como Dockerfile: trocar os papéis de dois arquivos muda a soma.
+same "$(sum_of Dockerfile app/b.txt other)" "$(sum_of Dockerfile other app/b.txt)" "a ordem dos caminhos, depois do Dockerfile, não muda a soma"
+differs "$(sum_of app/b.txt other/c.txt)" "$(sum_of other/c.txt app/b.txt)" "trocar o Dockerfile pelo caminho muda a soma"
+
+# Mudança no índice, ainda sem commit, também é recusada.
+echo "indexado" >"$repo/app/b.txt"
+git -C "$repo" add app/b.txt
+expect 2 "recusa mudança no índice sem commit" in_repo "$input_sum" Dockerfile app
+said "não commitada"
+git -C "$repo" reset -q --hard
+
+same "$(sum_of Dockerfile app)" "$(sum_of Dockerfile app/)" "a barra final dá a mesma soma"
+
+# A soma não depende da configuração de aspas do git da máquina.
+echo "acento" >"$repo/app/açaí.txt"
+commit_all acento
+git -C "$repo" config core.quotePath true
+quoted="$(sum_of Dockerfile app)"
+git -C "$repo" config core.quotePath false
+same "$quoted" "$(sum_of Dockerfile app)" "o core.quotePath não muda a soma"
+git -C "$repo" config --unset core.quotePath
+
+# Só roda na raiz do repositório.
+expect 2 "recusa rodar de um subdiretório" bash -c 'cd "$0/app" && exec "$@"' "$repo" "$input_sum" Dockerfile .
+said "raiz"
+
 mkdir "$tmp/semgit"
 expect 2 "recusa fora de um repositório git" bash -c 'cd "$0" && exec "$@"' "$tmp/semgit" "$input_sum" Dockerfile app
 said "input-sum:"
