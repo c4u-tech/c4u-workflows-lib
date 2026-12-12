@@ -179,6 +179,14 @@ jobs:
           mv .build-image/scripts "$RUNNER_TEMP/build-image/scripts"
           rm -rf .build-image
 
+      # Antes de qualquer comando do Docker: o token do docker login fica numa pasta só
+      # deste job, e não na ~/.docker do usuário do runner, que outro job ao mesmo tempo
+      # leria e de que sairia. O docker build usa o buildx, que tem de ser achado sem
+      # a ~/.docker.
+      - name: dar ao job a própria configuração do Docker
+        run: |
+          "$RUNNER_TEMP/build-image/scripts/docker-config.sh" buildx
+
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -359,12 +367,24 @@ jobs:
           docker tag "$IMAGE:$TAG" "$IMAGE:in-$SUM"
           docker push "$IMAGE:in-$SUM"
 
-      # O runner pode ser persistente: a credencial não fica no disco dele.
+      # O runner pode ser persistente: a credencial não fica no disco dele. Só a
+      # configuração do job: sem ela, o docker logout tiraria o login de outro job.
       - name: sair do registro
         if: always() && inputs.push
         env:
           REGISTRY: ${{ steps.inputs.outputs.registry }}
-        run: docker logout "$REGISTRY"
+        run: |
+          case "${DOCKER_CONFIG:-}" in
+            "$RUNNER_TEMP"/docker-config.*) docker logout "$REGISTRY" ;;
+          esac
+
+      # Depois do último comando do Docker. Só a pasta criada por este job.
+      - name: apagar a configuração do Docker do job
+        if: always()
+        run: |
+          case "${DOCKER_CONFIG:-}" in
+            "$RUNNER_TEMP"/docker-config.*) rm -rf "$DOCKER_CONFIG" ;;
+          esac
 
       - name: conferir o destino do pedido
         id: state
