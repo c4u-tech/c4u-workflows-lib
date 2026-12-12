@@ -261,6 +261,85 @@ if [ -e "$tmp/fixtures/dispatch-args" ]; then
   failures=$((failures + 1))
 fi
 
+echo "== input-sum"
+input_sum="$root/scripts/input-sum.sh"
+repo="$tmp/sumrepo"
+mkdir -p "$repo/app/src" "$repo/other"
+git -C "$repo" init -q
+git -C "$repo" config user.name "Teste"
+git -C "$repo" config user.email "teste@example.test"
+git -C "$repo" config commit.gpgsign false
+echo "FROM scratch" >"$repo/Dockerfile"
+echo "um" >"$repo/app/src/a.txt"
+echo "dois" >"$repo/app/b.txt"
+echo "fora" >"$repo/other/c.txt"
+git -C "$repo" add -A
+git -C "$repo" commit -q -m inicial
+# Roda o script na raiz do repositório de teste.
+in_repo() { bash -c 'cd "$0" && exec "$@"' "$repo" "$@"; }
+sum_of() { in_repo "$input_sum" "$@" 2>/dev/null; }
+commit_all() { git -C "$repo" add -A && git -C "$repo" commit -q -m "$1"; }
+differs() {
+  if [ "$1" != "$2" ]; then echo "ok: $3"; else
+    echo "FALHOU: $3"
+    failures=$((failures + 1))
+  fi
+}
+same() {
+  if [ "$1" = "$2" ]; then echo "ok: $3"; else
+    echo "FALHOU: $3"
+    failures=$((failures + 1))
+  fi
+}
+
+base="$(sum_of Dockerfile app)"
+if [[ "$base" =~ ^[0-9a-f]{64}$ ]]; then echo "ok: imprime 64 dígitos hexadecimais"; else
+  echo "FALHOU: imprime 64 dígitos hexadecimais (veio '$base')"
+  failures=$((failures + 1))
+fi
+expect 0 "uma soma sai com zero" in_repo "$input_sum" Dockerfile app
+same "$base" "$(sum_of Dockerfile app)" "a mesma árvore dá a mesma soma"
+same "$base" "$(sum_of Dockerfile app/src app/b.txt)" "dividir o caminho em arquivos dá a mesma soma"
+same "$(sum_of Dockerfile app/src app/b.txt)" "$(sum_of Dockerfile app/b.txt app/src)" "a ordem dos caminhos não muda a soma"
+echo "fora 2" >"$repo/other/c.txt" && commit_all fora
+same "$base" "$(sum_of Dockerfile app)" "mudar um arquivo fora dos caminhos não muda a soma"
+echo "um 2" >"$repo/app/src/a.txt" && commit_all dentro
+changed="$(sum_of Dockerfile app)"
+differs "$base" "$changed" "mudar um arquivo dentro de um caminho muda a soma"
+echo "FROM scratch # 2" >"$repo/Dockerfile" && commit_all dockerfile
+differs "$changed" "$(sum_of Dockerfile app)" "mudar só o Dockerfile muda a soma"
+committed="$(sum_of Dockerfile app)"
+echo "solto" >"$repo/app/novo.txt"
+same "$committed" "$(sum_of Dockerfile app)" "arquivo não rastreado não entra"
+rm "$repo/app/novo.txt"
+
+echo "mexido" >"$repo/app/b.txt"
+expect 2 "recusa arquivo rastreado com mudança não commitada" in_repo "$input_sum" Dockerfile app
+said "input-sum:"
+said "não commitada"
+git -C "$repo" checkout -q -- app/b.txt
+
+expect 2 "recusa menos de dois argumentos" in_repo "$input_sum" Dockerfile
+said "input-sum:"
+said "uso:"
+expect 2 "recusa sem argumentos" in_repo "$input_sum"
+expect 2 "recusa caminho com .." in_repo "$input_sum" Dockerfile ../app
+said "input-sum:"
+expect 2 "recusa .. no meio do caminho" in_repo "$input_sum" Dockerfile app/../other
+expect 2 "recusa caminho absoluto" in_repo "$input_sum" Dockerfile /etc
+expect 2 "recusa argumento que começa com hífen" in_repo "$input_sum" Dockerfile -app
+expect 2 "recusa caminho sem arquivo rastreado" in_repo "$input_sum" Dockerfile naoexiste
+said "input-sum:"
+said "naoexiste"
+echo "solto" >"$repo/untracked.txt"
+expect 2 "recusa caminho só com arquivo não rastreado" in_repo "$input_sum" Dockerfile untracked.txt
+said "untracked.txt"
+expect 2 "recusa Dockerfile que não existe" in_repo "$input_sum" Nada app
+said "Nada"
+mkdir "$tmp/semgit"
+expect 2 "recusa fora de um repositório git" bash -c 'cd "$0" && exec "$@"' "$tmp/semgit" "$input_sum" Dockerfile app
+said "input-sum:"
+
 if [ "$failures" -ne 0 ]; then
   echo "testes: $failures falha(s)"
   exit 1
