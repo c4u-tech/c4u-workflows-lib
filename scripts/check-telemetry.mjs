@@ -3,7 +3,13 @@
 // fora: lê o que um coletor gravou em arquivo e o que o serviço escreveu na saída
 // padrão. Não sabe em que linguagem o serviço foi escrito.
 //
-// uso: check-telemetry.mjs <diretório> <service.name esperado> [atributo=valor ...]
+// uso: check-telemetry.mjs [--profile=service|static] <diretório> <service.name esperado>
+//        [atributo=valor ...]
+//
+// O perfil vem como primeiro argumento; sem ele, vale service. O perfil static é o de
+// um contêiner que só serve arquivos e não tem SDK: só o registro, a saúde e o
+// traceparent que o workflow enviou são conferidos, e os atributos de recurso são
+// aceitos e ignorados (não há recurso para comparar).
 //
 // Cada atributo=valor é um atributo de recurso que tem de vir com exatamente esse
 // valor: é como quem roda o serviço confere que a identidade foi lida do ambiente, e
@@ -15,6 +21,8 @@
 //   stdout.log     a saída padrão do serviço
 //   healthz        o código HTTP que /healthz devolveu
 //   readyz         o código HTTP que /readyz devolveu
+//   traceparent    só no perfil static: o cabeçalho traceparent que o workflow enviou
+//                  (traces.jsonl e metrics.jsonl não são lidos nesse perfil)
 //
 // Sai com 0 se tudo confere, com 1 e uma linha por achado se algo falta, e com 2 se
 // falta argumento ou arquivo.
@@ -28,8 +36,16 @@ const fail = (code, message) => {
   process.exit(code);
 };
 
-const usage = "uso: check-telemetry.mjs <diretório> <service.name esperado> [atributo=valor ...]";
-const [directory, service, ...pairs] = process.argv.slice(2);
+const usage =
+  "uso: check-telemetry.mjs [--profile=service|static] <diretório> <service.name esperado> [atributo=valor ...]";
+const args = process.argv.slice(2);
+let profile = "service";
+if (args[0]?.startsWith("--profile=")) {
+  profile = args.shift().slice("--profile=".length);
+  if (!["service", "static"].includes(profile)) fail(2, usage);
+}
+const isStatic = profile === "static";
+const [directory, service, ...pairs] = args;
 if (!directory || !service) fail(2, usage);
 const expected = new Map([["service.name", service]]);
 for (const pair of pairs) {
@@ -38,7 +54,9 @@ for (const pair of pairs) {
   expected.set(pair.slice(0, at), pair.slice(at + 1));
 }
 
-const files = ["traces.jsonl", "metrics.jsonl", "stdout.log", "healthz", "readyz"];
+const files = isStatic
+  ? ["stdout.log", "healthz", "readyz", "traceparent"]
+  : ["traces.jsonl", "metrics.jsonl", "stdout.log", "healthz", "readyz"];
 for (const file of files) {
   if (!existsSync(join(directory, file))) fail(2, `falta o arquivo ${file} em ${directory}`);
 }
@@ -114,8 +132,9 @@ const checkNames = (where, attributes, extra) => {
   }
 };
 
-// Traces.
 const traceIds = new Set();
+if (!isStatic) {
+// Traces.
 let serverSpans = 0;
 for (const request of parse("traces.jsonl")) {
   for (const resourceSpans of request.resourceSpans ?? []) {
@@ -160,46 +179,100 @@ for (const request of parse("metrics.jsonl")) {
   }
 }
 if (durationPoints === 0) found("métricas: nenhum ponto de http.server.request.duration chegou ao coletor");
+}
 
 // Registro.
 const hex32 = /^[0-9a-f]{32}$/;
 const hex16 = /^[0-9a-f]{16}$/;
-let correlated = false;
-lines("stdout.log").forEach((line, index) => {
-  const where = `stdout.log, linha ${index + 1}`;
-  let record;
-  try {
-    record = JSON.parse(line);
-  } catch {
-    record = null;
-  }
-  if (record === null || typeof record !== "object" || Array.isArray(record)) {
-    found(`${where}: não é um objeto JSON`);
-    return;
-  }
-  for (const key of ["time", "level", "msg"]) {
-    if (!(key in record)) found(`${where}: falta o campo ${key}`);
-  }
-  for (const key of Object.keys(record)) {
-    if (isRefused(key, refusedInLog)) found(`${where}: o campo ${key} não pode sair do serviço`);
-  }
-  if (
-    typeof record.trace_id === "string" &&
-    hex32.test(record.trace_id) &&
-    traceIds.has(record.trace_id) &&
-    typeof record.span_id === "string" &&
-    hex16.test(record.span_id)
-  ) {
-    correlated = true;
-  }
-});
-if (!correlated) found("registro: nenhuma linha do registro tem o trace_id de um trace recebido, com o span_id");
+if (!isStatic) {
+  let correlated = false;
+  lines("stdout.log").forEach((line, index) => {
+    const where = `stdout.log, linha ${index + 1}`;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      record = null;
+    }
+    if (record === null || typeof record !== "object" || Array.isArray(record)) {
+      found(`${where}: não é um objeto JSON`);
+      return;
+    }
+    for (const key of ["time", "level", "msg"]) {
+      if (!(key in record)) found(`${where}: falta o campo ${key}`);
+    }
+    for (const key of Object.keys(record)) {
+      if (isRefused(key, refusedInLog)) found(`${where}: o campo ${key} não pode sair do serviço`);
+    }
+    if (
+      typeof record.trace_id === "string" &&
+      hex32.test(record.trace_id) &&
+      traceIds.has(record.trace_id) &&
+      typeof record.span_id === "string" &&
+      hex16.test(record.span_id)
+    ) {
+      correlated = true;
+    }
+  });
+  if (!correlated) found("registro: nenhuma linha do registro tem o trace_id de um trace recebido, com o span_id");
+}
+
+// Perfil static: o registro é a única telemetria do serviço.
+const checkStatic = () => {
+  const traceparent = /^00-([0-9a-f]{32})-([0-9a-f]{16})-01$/.exec(read("traceparent").trim());
+  if (!traceparent) fail(2, "traceparent: fora da forma 00-<32 hex>-<16 hex>-01");
+  const [, sentTrace, sentSpan] = traceparent;
+  let matched = false;
+  let withoutId = false;
+  lines("stdout.log").forEach((line, index) => {
+    const where = `stdout.log, linha ${index + 1}`;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      record = null;
+    }
+    if (record === null || typeof record !== "object" || Array.isArray(record)) {
+      found(`${where}: não é um objeto JSON`);
+      return;
+    }
+    const isRequest = record.msg === "request";
+    const keys = isRequest
+      ? ["time", "level", "msg", "http.request.method", "url.path", "http.response.status_code", "duration_ms"]
+      : ["time", "level", "msg"];
+    for (const key of keys) {
+      if (!(key in record)) found(`${where}: falta o campo ${key}`);
+    }
+    for (const key of Object.keys(record)) {
+      if (isRefused(key, refusedInLog)) found(`${where}: o campo ${key} não pode sair do serviço`);
+    }
+    if ("trace_id" in record && !(typeof record.trace_id === "string" && hex32.test(record.trace_id))) {
+      found(`${where}: trace_id fora da forma`);
+    }
+    if ("span_id" in record && !(typeof record.span_id === "string" && hex16.test(record.span_id))) {
+      found(`${where}: span_id fora da forma`);
+    }
+    if (!isRequest) return;
+    if ("duration_ms" in record && typeof record.duration_ms !== "number") {
+      found(`${where}: duration_ms não é um número`);
+    }
+    if (healthRoutes.includes(record["url.path"])) {
+      found(`${where}: pedido de saúde (${record["url.path"]}) não gera linha`);
+    }
+    if (record.trace_id === sentTrace && record.span_id === sentSpan) matched = true;
+    if (!("trace_id" in record)) withoutId = true;
+  });
+  if (!matched) found("registro: nenhuma linha traz o trace_id e o span_id do traceparent enviado");
+  if (!withoutId) found("registro: nenhuma linha de pedido sem trace_id");
+};
 
 // Saúde.
 for (const probe of ["healthz", "readyz"]) {
   const code = read(probe).trim();
   if (code !== "200") found(`saúde: ${probe} respondeu ${code || "nada"}, esperado 200`);
 }
+
+if (isStatic) checkStatic();
 
 if (findings.length > 0) {
   for (const finding of findings) console.error(`${name}: ${finding}`);

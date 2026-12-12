@@ -165,6 +165,25 @@ said 'traces.jsonl'
 expect 2 "falta o nome do serviço" node "$check_telemetry" "$telemetry/good"
 said 'uso:'
 
+# Perfil static: um contêiner que só serve arquivos, sem SDK, e por isso só com o registro.
+expect 0 "perfil static que segue" node "$check_telemetry" --profile=static "$telemetry/static-good" acme-web
+expect 1 "static: linha em texto" node "$check_telemetry" --profile=static "$telemetry/static-text-line" acme-web
+said 'não é um objeto JSON'
+expect 1 "static: saúde no registro" node "$check_telemetry" --profile=static "$telemetry/static-health-logged" acme-web
+said 'pedido de saúde (/healthz) não gera linha'
+expect 1 "static: falta campo do pedido" node "$check_telemetry" --profile=static "$telemetry/static-missing-field" acme-web
+said 'falta o campo http.response.status_code'
+expect 1 "static: campo recusado" node "$check_telemetry" --profile=static "$telemetry/static-refused-field" acme-web
+said 'o campo client.address não pode sair do serviço'
+expect 1 "static: traceparent ignorado" node "$check_telemetry" --profile=static "$telemetry/static-no-traceparent-line" acme-web
+said 'nenhuma linha traz o trace_id e o span_id do traceparent enviado'
+expect 1 "static: trace_id fora da forma" node "$check_telemetry" --profile=static "$telemetry/static-bad-trace-id" acme-web
+said 'trace_id fora da forma'
+expect 1 "static: id sem cabeçalho" node "$check_telemetry" --profile=static "$telemetry/static-id-without-header" acme-web
+said 'nenhuma linha de pedido sem trace_id'
+expect 2 "perfil desconhecido" node "$check_telemetry" --profile=other "$telemetry/good" acme-api
+expect 0 "sem perfil, o de serviço" node "$check_telemetry" "$telemetry/good" acme-api
+
 echo "== install-grype"
 # A soma fixada é a do pacote amd64: noutra arquitetura, recusa antes de baixar.
 fixtures
