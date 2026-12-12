@@ -33,7 +33,7 @@ inert() {
 }
 
 refuse() {
-  echo "reuse-image: recusada: $*" >&2
+  echo "reuse-image: refused: $*" >&2
   echo miss
   exit 0
 }
@@ -64,7 +64,7 @@ if ! docker pull "$image:in-$sum" >"$out" 2>"$errors"; then
   shopt -s nocasematch
   error="$(cat "$errors")"
   if [[ "$error" != *"manifest unknown"* && "$error" != *"not found"* ]]; then
-    echo "reuse-image: a busca falhou por outro motivo" >&2
+    echo "reuse-image: lookup failed" >&2
   fi
   echo miss
   exit 0
