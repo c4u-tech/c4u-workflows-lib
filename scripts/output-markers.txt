@@ -1,0 +1,14 @@
+# Os marcadores de saída que outro programa procura, lidos por
+# scripts/check-identifiers.py como a classe `marker`. Um por linha, como aparece na
+# saída; `#` no começo da linha é comentário. Linha que só um teste procura é mensagem
+# ao operador, não marcador, e não entra aqui.
+
+# Saída de erro do reuse-image.sh, procurada pelo build-image.yml para os avisos do
+# resumo.
+reuse-image: refused:
+reuse-image: lookup failed
+
+# Veredito do reuse-image.sh na saída padrão, conferido pelo build-image.yml:
+# "miss", ou "hit" seguido do digest.
+miss
+hit sha256:

@@ -1,0 +1,6 @@
+# english
+ci
+build
+project
+
+# proper-names

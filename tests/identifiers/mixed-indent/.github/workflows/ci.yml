@@ -1,0 +1,19 @@
+name: ci
+
+on:
+    workflow_call:
+        inputs:
+            caminho:
+                type: string
+        secrets:
+            chave:
+                required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+        resultado: ${{ steps.a.outputs.r }}
+    steps:
+        - id: a
+          run: echo r=1

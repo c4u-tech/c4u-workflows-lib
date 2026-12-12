@@ -333,14 +333,48 @@ tests/run.sh
 ```
 
 ```bash
-shellcheck scripts/*.sh tests/run.sh
+shellcheck scripts/*.sh tests/run.sh tests/check-identifiers.sh
 ```
 
-Os testes não usam Docker nem rede. A CI roda os dois e mais o `build-image.yml`
+Os testes não usam Docker nem rede, e o `tests/run.sh` roda também a tabela de casos do
+portão do idioma dos nomes (`tests/check-identifiers.sh`) e o portão sobre este
+repositório. A CI roda os dois comandos acima e mais o `build-image.yml`
 inteiro sobre `tests/dockerfiles/good`, sem publicar. O `check-observability.yml` não
 roda na CI daqui: precisa de uma imagem que siga o padrão, e é provado por quem chama.
 
 Uma versão nova é uma etiqueta `vX.Y.Z` sobre um commit do `dev`.
+
+### O idioma dos nomes
+
+O que uma máquina lê fica em inglês; o que uma pessoa lê (comentário, documento,
+mensagem ao operador) fica em português. O `scripts/check-identifiers.py` confere a
+primeira metade. Ele tira dos arquivos rastreados pelo git os nomes de contrato: o
+nome, os jobs, as entradas, as saídas, os segredos e os `id:` de passo de cada
+workflow em `.github/workflows/`; as variáveis `vars.X` e `secrets.X`; o nome de todo
+`.sh`, `.py` e `.mjs` e de tudo em `scripts/`; e as linhas de
+`scripts/output-markers.txt`, as linhas de saída que outro programa procura. Cada nome
+vira palavras (`reuse_paths`, `input-sum`, `imageURLs`), e cada palavra tem de estar em
+`scripts/identifier-words.txt`. Uma palavra da lista que nenhum nome usa também é
+achado. Sai com 0 se está tudo certo, 1 com achado e 2 com uso errado ou arquivo que
+não se lê; `--list` mostra os nomes sem conferir.
+
+O portão falha alto quando não consegue ler: um arquivo em `.github/workflows/` que não
+é `.yml` ou `.yaml`, ou numa subpasta; um workflow sem `name:` ou sem job; e o estilo de
+fluxo (`{…}`, `[…]`) nas chaves que ele lê e nos itens da lista de passos.
+
+Para resolver um achado, renomeie o nome. Se a palavra é inglês, ela entra em
+`# english`, no mesmo PR; nome de produto, marca ou ferramenta entra em
+`# proper-names`. Palavra em português não entra na lista. Se o nome já é contrato
+público (entrada, saída, segredo ou job de um workflow que outro repositório chama), a
+palavra vai para `# pending` enquanto se decide a troca: o nome passa, com um aviso.
+
+O que ele não vê: action composta, arquivo que ainda não foi adicionado ao git, os
+nomes em `env:`, o `name:` de um job, `environment:` e `concurrency`, o nome que um
+passo escreve em `$GITHUB_OUTPUT` e outro lê como `steps.X.outputs.Y` (`hit=`,
+`digest=`), o nome de um diretório (só o nome do arquivo é conferido), as árvores de
+exemplo em `tests/identifiers/`, uma linha de saída que outro programa procura e não
+foi declarada em `scripts/output-markers.txt`, e uma palavra em português que alguém
+aceitou na revisão.
 
 ## Licença
 

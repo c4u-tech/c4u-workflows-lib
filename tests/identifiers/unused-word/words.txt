@@ -1,0 +1,11 @@
+# english
+ci
+files
+dry
+run
+app
+key
+gate
+orphan
+
+# proper-names

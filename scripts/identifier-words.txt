@@ -1,0 +1,67 @@
+# O vocabulário dos nomes de contrato, lido por scripts/check-identifiers.py. Uma
+# palavra por linha, em minúsculas. Todo nome que uma máquina lê se divide em
+# palavras, e cada uma tem de estar aqui; uma palavra que nenhum nome usa é achado.
+# `#` abre comentário. As duas seções abaixo são obrigatórias: palavras do inglês, e
+# nomes próprios de produto, marca ou ferramenta, que não se traduzem. Uma terceira
+# seção, opcional, `# pending`, guarda a palavra de um achado com custo enquanto se
+# decide: o nome que a usa passa, com aviso.
+
+# english
+app
+args
+attest
+build
+check
+ci
+client
+compose
+config
+context
+deploy
+digest
+env
+failed
+file
+hit
+id
+identifier
+identifiers
+image
+input
+inputs
+install
+key
+login
+lookup
+markers
+miss
+observability
+output
+path
+paths
+port
+private
+profile
+push
+refused
+repository
+request
+reuse
+run
+runner
+self
+service
+sha256
+state
+sum
+tag
+telemetry
+test
+untrusted
+wait
+words
+
+# proper-names
+docker
+dockerfile
+grype

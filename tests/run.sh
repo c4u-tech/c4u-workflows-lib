@@ -1102,6 +1102,14 @@ push_check 2 "recusa um argumento" "$img"
 push_check 2 "recusa quatro argumentos" "$img" v1 "$pushed_digest" x
 stderr_has "push-image:"
 
+echo "== check-identifiers"
+# A tabela de casos do portão, com as árvores de tests/identifiers, e o portão sobre os
+# nomes deste repositório.
+expect 0 "os casos do check-identifiers" sh "$root/tests/check-identifiers.sh"
+said "todos os casos certos"
+expect 0 "os nomes deste repositório" python3 "$root/scripts/check-identifiers.py"
+said "tudo certo"
+
 if [ "$failures" -ne 0 ]; then
   echo "testes: $failures falha(s)"
   exit 1

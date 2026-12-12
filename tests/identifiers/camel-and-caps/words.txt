@@ -1,0 +1,14 @@
+# english
+build
+id
+release
+registry
+project
+app
+image
+ipv4
+urls
+cache
+apis
+
+# proper-names

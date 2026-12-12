@@ -1,0 +1,14 @@
+name: ci
+
+on:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # ${{ vars.COMENTADO }}
+    if: vars.SEM_CHAVES == 1
+    steps:
+      - run: |
+          echo "${{
+            vars.MULTI_LINHA }}"
