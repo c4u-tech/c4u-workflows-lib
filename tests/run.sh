@@ -276,7 +276,8 @@ echo "fora" >"$repo/other/c.txt"
 git -C "$repo" add -A
 git -C "$repo" commit -q -m inicial
 # Roda o script na raiz do repositório de teste.
-in_repo() { bash -c 'cd "$0" && exec "$@"' "$repo" "$@"; }
+in_dir() ( cd "$1" && shift && "$@" )
+in_repo() { in_dir "$repo" "$@"; }
 sum_of() { in_repo "$input_sum" "$@" 2>/dev/null; }
 commit_all() { git -C "$repo" add -A && git -C "$repo" commit -q -m "$1"; }
 differs() {
@@ -366,11 +367,11 @@ same "$quoted" "$(sum_of Dockerfile app)" "o core.quotePath não muda a soma"
 git -C "$repo" config --unset core.quotePath
 
 # Só roda na raiz do repositório.
-expect 2 "recusa rodar de um subdiretório" bash -c 'cd "$0/app" && exec "$@"' "$repo" "$input_sum" Dockerfile .
+expect 2 "recusa rodar de um subdiretório" in_dir "$repo/app" "$input_sum" Dockerfile .
 said "raiz"
 
 mkdir "$tmp/semgit"
-expect 2 "recusa fora de um repositório git" bash -c 'cd "$0" && exec "$@"' "$tmp/semgit" "$input_sum" Dockerfile app
+expect 2 "recusa fora de um repositório git" in_dir "$tmp/semgit" "$input_sum" Dockerfile app
 said "input-sum:"
 
 # Barras depois do ./ também caem; o que sobra continua sob as mesmas recusas.
