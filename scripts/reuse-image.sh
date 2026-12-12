@@ -26,10 +26,10 @@ fail() {
 
 # O runner lê como comando do workflow a linha que começa com :: depois de qualquer
 # espaço, inclusive o não separável, e a que traz ##[; e corta linhas também num \r
-# sozinho. O \r vira quebra de linha, cada linha ganha "| " na frente e o ##[ é desfeito.
-# O awk termina a última linha, mesmo sem quebra no fim.
+# sozinho. O \r\n é uma quebra só, o \r sozinho vira quebra de linha, cada linha ganha
+# "| " na frente e o ##[ é desfeito. O awk termina a última linha, mesmo sem quebra no fim.
 inert() {
-  tr '\r' '\n' | awk '{ gsub(/##\[/, "# #["); print "| " $0 }'
+  awk '{ sub(/\r$/, ""); gsub(/##\[/, "# #["); gsub(/\r/, "\n| "); print "| " $0 }'
 }
 
 refuse() {

@@ -450,6 +450,10 @@ case "$1" in
   tag)
     if [ -n "${TAG_FAIL:-}" ]; then echo "tag falhou" >&2; exit 1; fi
     ;;
+  push)
+    if [ -n "${PUSH_FAIL:-}" ]; then echo "push falhou" >&2; exit 1; fi
+    printf '%s\n' "${PUSH_OUTPUT-${2##*:}: digest: sha256:$(printf 'f%.0s' $(seq 64)) size: 528}"
+    ;;
 esac
 MOCK
 # gh: também guarda os argumentos, um por linha, em $FIXTURES/gh-args; imprime
@@ -665,6 +669,16 @@ stderr_has "reuse-image: a busca falhou por outro motivo"
 stderr_has "unauthorized: denied"
 calls_are "docker pull $img:in-$hex" "outro motivo: tag e gh nunca são chamados"
 
+# Uma saída com \r\n não ganha linha vazia: o \r\n é uma quebra só.
+fixtures
+PULL_OUTPUT=$'linha um\r\nlinha dois' reuse_check 0 "saída do pull com \\r\\n" "$img" v1 "$hex" "${ctx[@]}"
+stderr_has "| linha um"
+stderr_has "| linha dois"
+if grep -q '^| *$' "$tmp/reuse.err" || grep -q $'\r' "$tmp/reuse.err"; then
+  echo "FALHOU: o CR LF virou duas quebras ou sobrou um CR"
+  failures=$((failures + 1))
+else echo "ok: o CR LF é uma quebra só"; fi
+
 # O que as ferramentas imprimem chega ao registro do job. Cada linha delas ganha "| "
 # na frente, depois de o \r virar quebra de linha, e o ##[ é desfeito: nenhuma vira
 # comando do workflow, nem se passa por uma linha do próprio script.
@@ -723,6 +737,71 @@ if ls "$tmp"/pull.err "${TMPDIR:-/tmp}"/pull.err >/dev/null 2>&1; then
   echo "FALHOU: sobrou pull.err"
   failures=$((failures + 1))
 fi
+
+echo "== push-image"
+push_image="$root/scripts/push-image.sh"
+pushed_digest="sha256:$(printf 'f%.0s' $(seq 64))"
+push_check() {
+  local want="$1" title="$2" got
+  shift 2
+  rm -f "$tmp/reuse.out" "$tmp/reuse.err"
+  PATH="$tmp/dockerbin:$PATH" FIXTURES="$tmp/fixtures" "$push_image" "$@" >"$tmp/reuse.out" 2>"$tmp/reuse.err"
+  got=$?
+  if [ "$got" -eq "$want" ]; then echo "ok: $title"; else
+    echo "FALHOU: $title (esperado $want, veio $got)"
+    sed 's/^/    /' "$tmp/reuse.err"
+    failures=$((failures + 1))
+  fi
+}
+
+fixtures
+push_check 0 "publica e lê o digest da saída do push" "$img" v1
+stdout_is "$pushed_digest"
+calls_are "docker push $img:v1" "só o push, sem inspect"
+stderr_has "| v1: digest: $pushed_digest size: 528"
+
+fixtures
+push_check 0 "com o digest conferido igual: sai com zero" "$img" v1 "$pushed_digest"
+stdout_is "$pushed_digest"
+
+fixtures
+push_check 4 "com o digest conferido diferente: sai com 4" "$img" v1 "$pulled_digest"
+stdout_is ""
+stderr_has "push-image: o digest publicado ($pushed_digest) não é o conferido ($pulled_digest)"
+
+fixtures
+PUSH_OUTPUT="v1: digest: sha256:$(printf '1%.0s' $(seq 64)) size: 1
+v1: digest: $pushed_digest size: 2" push_check 0 "duas linhas de digest: vale a última" "$img" v1
+stdout_is "$pushed_digest"
+
+fixtures
+PUSH_OUTPUT=$'v1: digest: '"$pushed_digest"$' size: 528\r' push_check 0 "linha de digest com \\r no fim" "$img" v1
+stdout_is "$pushed_digest"
+
+fixtures
+PUSH_OUTPUT="pushed, sem digest" push_check 3 "push sem linha de digest: sai com 3" "$img" v1
+stdout_is ""
+stderr_has "push-image: não foi possível ler o digest publicado"
+
+fixtures
+PUSH_OUTPUT="v1: digest: sha256:abc size: 1" push_check 3 "digest fora do formato: sai com 3" "$img" v1
+stdout_is ""
+
+fixtures
+PUSH_FAIL=1 push_check 1 "push que falha: sai com 1" "$img" v1
+stdout_is ""
+stderr_has "| push falhou"
+
+fixtures
+PUSH_OUTPUT=$'::error::do push\r##[warning]x\nreuse-image: recusada: falsa' push_check 3 "saída do push com comando do workflow" "$img" v1
+stderr_inert "a saída do push é desarmada"
+
+push_check 2 "recusa imagem com marca" "$img:x" v1
+push_check 2 "recusa marca com espaço" "$img" "a b"
+push_check 2 "recusa digest conferido fora do formato" "$img" v1 sha256:abc
+push_check 2 "recusa um argumento" "$img"
+push_check 2 "recusa quatro argumentos" "$img" v1 "$pushed_digest" x
+stderr_has "push-image:"
 
 if [ "$failures" -ne 0 ]; then
   echo "testes: $failures falha(s)"

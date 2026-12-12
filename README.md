@@ -139,12 +139,16 @@ os `build_args`, e procura no registro a marca `in-<soma>`.
   inclusive uma falha da própria conferência ou um `gh` que não responde em dois
   minutos, quer dizer construir: o job não falha por isso, e
   o resumo diz qual conferência recusou a imagem. O job falha, sim, com argumento fora
-  do formato, com uma marca local que não pôde ser dada à imagem conferida e com um
-  digest publicado diferente do conferido: uma imagem que não é a conferida nunca vai
-  para a implantação.
+  do formato, com um `REUSE_IMAGE_GH_TIMEOUT` inválido no ambiente do runner, com um
+  veredito ilegível da busca, com uma marca local que não pôde ser dada à imagem
+  conferida e com um digest publicado diferente do conferido. Quem chama em runner do
+  GitHub não provoca nem o `REUSE_IMAGE_GH_TIMEOUT` inválido nem o veredito ilegível. O
+  digest publicado é o que o próprio `docker push` informa, e o job confere que o
+  digest entregue à implantação é o conferido.
 - **Mesmo ref, e não só mesmo ramo.** Quem chama em push num ramo reaproveita o que
-  foi feito nesse ramo. Quem chama em push de etiqueta (`refs/tags/v1.2.3`) nunca
-  reaproveita: cada etiqueta é um ref diferente.
+  foi feito nesse ramo. Quem chama em push de etiqueta (`refs/tags/v1.2.3`) não
+  reaproveita de uma etiqueta para outra, porque cada etiqueta é um ref diferente; só
+  uma execução repetida na mesma etiqueta reaproveita.
 - **A imagem reaproveitada é conferida e varrida** como uma nova. Uma imagem publicada
   há semanas pode ter ganhado vulnerabilidade conhecida desde então.
 - **`in-<soma>` continua sendo uma marca mutável no pacote do produto**, mas uma imagem
@@ -199,8 +203,8 @@ repositório e a essa permissão: dispara workflow, e não lê nem escreve conte
 ### O que o runner precisa ter
 
 Linux em `amd64`, com `docker`, `git`, `curl`, `node`, `tar` e `sha256sum`; com
-`reuse_paths`, também o `timeout` e um `gh` recente, que aceite `--signer-workflow` e
-`--source-ref`. Os runners do GitHub têm todos. A varredura usa um pacote fixado
+`reuse_paths`, também o `timeout` e um `gh` recente, que aceite `--signer-workflow`,
+`--source-ref` e `--limit`. Os runners do GitHub têm todos. A varredura usa um pacote fixado
 por soma, que só existe aqui para `amd64`: noutra arquitetura o passo recusa, com o
 motivo.
 

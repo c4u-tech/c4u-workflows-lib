@@ -197,8 +197,10 @@ jobs:
       # contexto e os argumentos de construção entram na soma, além dos arquivos. A
       # imagem achada só é aceita com a etiqueta da soma e com a atestação de
       # procedência deste workflow, do mesmo repositório e do mesmo ref; recusada, é
-      # construída, com um aviso. O job só falha aqui com argumento fora do formato ou
-      # com a marca local que não pôde ser dada à imagem conferida.
+      # construída, com um aviso. O job só falha aqui com argumento fora do formato, com
+      # um REUSE_IMAGE_GH_TIMEOUT inválido, com um veredito ilegível ou com a marca
+      # local que não pôde ser dada à imagem conferida. Quem chama em runner do GitHub
+      # não provoca nem o REUSE_IMAGE_GH_TIMEOUT inválido nem o veredito ilegível.
       - name: somar as entradas
         id: sum
         if: steps.inputs.outputs.reuse == 'true'
@@ -305,23 +307,18 @@ jobs:
           VERIFIED: ${{ steps.reuse.outputs.verified }}
           SUM: ${{ steps.sum.outputs.sum }}
         run: |
-          docker push "$IMAGE:$TAG"
-          digests="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$TAG")"
-          digest=""
-          while IFS= read -r line; do
-            case "$line" in
-              "$IMAGE@"*)
-                digest="${line#"$IMAGE@"}"
-                break
-                ;;
-            esac
-          done <<<"$digests"
+          # O digest vem da saída do próprio push. Com hit, ele tem de ser o conferido.
+          expected=""
+          [ "$HIT" = true ] && expected="$VERIFIED"
+          status=0
+          digest="$("$RUNNER_TEMP/build-image/scripts/push-image.sh" "$IMAGE" "$TAG" ${expected:+"$expected"})" || status=$?
+          case "$status" in
+            0) ;;
+            3) echo "::error::não foi possível ler o digest publicado"; exit 1 ;;
+            4) echo "::error::o digest publicado não é o da procedência conferida ($VERIFIED); a implantação não é pedida"; exit 1 ;;
+            *) echo "::error::a publicação falhou"; exit 1 ;;
+          esac
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::não foi possível ler o digest publicado"; exit 1; }
-          # A imagem reaproveitada só segue se o digest publicado é o que foi conferido.
-          if [ "$HIT" = true ] && [ "$digest" != "$VERIFIED" ]; then
-            echo "::error::o digest publicado ($digest) não é o da procedência conferida ($VERIFIED); a implantação não é pedida"
-            exit 1
-          fi
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
           if [ "$REUSE" != true ]; then
             echo "Publicada: $IMAGE@$digest" >>"$GITHUB_STEP_SUMMARY"
