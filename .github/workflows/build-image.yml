@@ -91,14 +91,15 @@ jobs:
       IMAGE: ${{ inputs.image }}
       TAG: ${{ inputs.tag }}
       BUILD_ARGS: ${{ inputs.build_args }}
-      REUSE_PATHS: ${{ inputs.reuse_paths }}
-      PUSH: ${{ inputs.push }}
       SERVICE: ${{ inputs.service }}
       ENVIRONMENT: ${{ inputs.env }}
       STATE_REPOSITORY: ${{ inputs.state_repository }}
     steps:
       - name: conferir as entradas
         id: inputs
+        env:
+          REUSE_PATHS: ${{ inputs.reuse_paths }}
+          PUSH: ${{ inputs.push }}
         run: |
           refuse() {
             echo "::error::$1"
@@ -122,6 +123,7 @@ jobs:
           done <<<"$REUSE_PATHS"
           reuse=false
           if [ "$requested" = true ]; then
+            [[ "$TAG" =~ ^in-[0-9a-f]{64}$ ]] && refuse "tag inválida: in- seguido de 64 dígitos hexadecimais é reservada ao reaproveitamento"
             if [ "$PUSH" = true ]; then
               reuse=true
             else
@@ -189,19 +191,23 @@ jobs:
       # Com reuse_paths e push: a soma das entradas, o registro e a busca da imagem de
       # entradas iguais, nesta ordem. A soma que falha derruba o job: quem pediu o
       # reaproveitamento com um caminho errado não o perde em silêncio. Qualquer falha
-      # do pull leva à construção; só a que não é "não encontrada" ganha um aviso.
+      # do pull leva à construção; só a que não é "não encontrada" ganha um aviso. O
+      # contexto e os argumentos de construção entram na soma, além dos arquivos.
       - name: somar as entradas
         id: sum
         if: steps.inputs.outputs.reuse == 'true'
         env:
           DOCKERFILE_PATH: ${{ steps.inputs.outputs.dockerfile }}
+          REUSE_PATHS: ${{ inputs.reuse_paths }}
         run: |
           paths=()
           while IFS= read -r line; do
             [ -z "$line" ] && continue
             paths+=("$line")
           done <<<"$REUSE_PATHS"
-          sum="$("$RUNNER_TEMP/build-image/scripts/input-sum.sh" "$DOCKERFILE_PATH" "${paths[@]}")"
+          sum="$("$RUNNER_TEMP/build-image/scripts/input-sum.sh" \
+            --extra "context=$CONTEXT" --extra "build_args=$BUILD_ARGS" \
+            "$DOCKERFILE_PATH" "${paths[@]}")"
           [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::soma das entradas ilegível"; exit 1; }
           echo "sum=$sum" >>"$GITHUB_OUTPUT"
 
@@ -218,18 +224,15 @@ jobs:
         env:
           SUM: ${{ steps.sum.outputs.sum }}
         run: |
-          errors="$RUNNER_TEMP/pull.err"
-          if docker pull "$IMAGE:in-$SUM" 2>"$errors"; then
-            docker tag "$IMAGE:in-$SUM" "$IMAGE:$TAG"
-            echo "hit=true" >>"$GITHUB_OUTPUT"
-          else
-            error="$(cat "$errors")"
-            printf '%s\n' "$error"
-            if [[ "$error" != *"manifest unknown"* && "$error" != *"not found"* ]]; then
-              echo "Aviso: a busca da imagem de entradas iguais falhou por outro motivo que não a ausência dela; a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
-            fi
-            echo "hit=false" >>"$GITHUB_OUTPUT"
+          errors="$(mktemp)"
+          trap 'rm -f "$errors"' EXIT
+          verdict="$("$RUNNER_TEMP/build-image/scripts/reuse-image.sh" "$IMAGE" "$TAG" "$SUM" 2>"$errors")" || { cat "$errors"; exit 1; }
+          cat "$errors"
+          [[ "$verdict" == hit || "$verdict" == miss ]] || { echo "::error::veredito da busca ilegível"; exit 1; }
+          if grep -q '^reuse-image: a busca falhou por outro motivo$' "$errors"; then
+            echo "Aviso: a busca da imagem de entradas iguais falhou por outro motivo que não a ausência dela; a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
           fi
+          echo "hit=$([ "$verdict" = hit ] && echo true || echo false)" >>"$GITHUB_OUTPUT"
 
       - name: construir
         if: steps.reuse.outputs.hit != 'true'

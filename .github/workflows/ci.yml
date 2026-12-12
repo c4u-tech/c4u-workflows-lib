@@ -36,5 +36,7 @@ jobs:
       tag: ci
       build_args: |
         EXAMPLE=1
+      reuse_paths: |
+        tests/dockerfiles/good
       push: false
       deploy: false

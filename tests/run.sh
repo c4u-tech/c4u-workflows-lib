@@ -373,6 +373,142 @@ mkdir "$tmp/semgit"
 expect 2 "recusa fora de um repositório git" bash -c 'cd "$0" && exec "$@"' "$tmp/semgit" "$input_sum" Dockerfile app
 said "input-sum:"
 
+# --extra: texto que entra na soma, sempre como texto.
+plain="$(sum_of Dockerfile app)"
+ea="$(sum_of --extra a=1 Dockerfile app)"
+differs "$plain" "$ea" "um --extra muda a soma"
+same "$ea" "$(sum_of --extra a=1 Dockerfile app)" "o mesmo --extra dá a mesma soma"
+differs "$ea" "$(sum_of --extra a=2 Dockerfile app)" "outro --extra muda a soma"
+differs "$(sum_of --extra a=1 --extra b=2 Dockerfile app)" "$(sum_of --extra b=2 --extra a=1 Dockerfile app)" "a ordem dos --extra conta"
+differs "$ea" "$(sum_of --extra a=1 --extra a=1 Dockerfile app)" "um --extra repetido muda a soma"
+multi="$(sum_of --extra $'x=1\ny=2 z' Dockerfile app)"
+if [[ "$multi" =~ ^[0-9a-f]{64}$ ]]; then echo "ok: --extra com quebra de linha, espaço e igual"; else
+  echo "FALHOU: --extra com quebra de linha, espaço e igual (veio '$multi')"
+  failures=$((failures + 1))
+fi
+looks="$(sum_of --extra ':(exclude)app/b.txt' Dockerfile app)"
+if [[ "$looks" =~ ^[0-9a-f]{64}$ ]]; then echo "ok: --extra que parece pathspec é só texto"; else
+  echo "FALHOU: --extra que parece pathspec é só texto (veio '$looks')"
+  failures=$((failures + 1))
+fi
+differs "$plain" "$looks" "o --extra de aparência de pathspec entra na soma"
+if [[ "$(sum_of --extra '../x' Dockerfile app)" =~ ^[0-9a-f]{64}$ ]]; then echo "ok: --extra com .. é só texto"; else
+  echo "FALHOU: --extra com .. é só texto"
+  failures=$((failures + 1))
+fi
+expect 2 "recusa --extra sem valor" in_repo "$input_sum" Dockerfile app --extra
+expect 2 "recusa --extra sem valor e sem caminhos" in_repo "$input_sum" --extra
+said "input-sum:"
+expect 2 "--extra depois dos posicionais vale como caminho e é recusado" in_repo "$input_sum" Dockerfile app --extra a=1
+# Um ./ na frente não muda a soma.
+same "$plain" "$(sum_of ./Dockerfile ./app)" "./ na frente dos argumentos não muda a soma"
+same "$plain" "$(sum_of ././Dockerfile ././app)" "./ repetido na frente não muda a soma" 
+
+echo "== reuse-image"
+reuse_image="$root/scripts/reuse-image.sh"
+mkdir -p "$tmp/dockerbin"
+cat >"$tmp/dockerbin/docker" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FIXTURES/docker-calls"
+case "$1" in
+  pull)
+    if [ -n "${PULL_ERROR:-}" ]; then printf '%s\n' "$PULL_ERROR" >&2; exit 1; fi
+    echo "pulled $2"
+    ;;
+  tag)
+    if [ -n "${TAG_FAIL:-}" ]; then echo "tag falhou" >&2; exit 1; fi
+    ;;
+esac
+MOCK
+chmod +x "$tmp/dockerbin/docker"
+img=ghcr.io/example-org/app
+hex="$(printf 'a%.0s' $(seq 64))"
+# Roda o script com o docker de mentira na frente; stdout e stderr ficam em arquivos.
+reuse() {
+  rm -f "$tmp/reuse.out" "$tmp/reuse.err"
+  PATH="$tmp/dockerbin:$PATH" FIXTURES="$tmp/fixtures" "$reuse_image" "$@" >"$tmp/reuse.out" 2>"$tmp/reuse.err"
+}
+reuse_check() {
+  local want="$1" title="$2" got
+  shift 2
+  reuse "$@"
+  got=$?
+  if [ "$got" -eq "$want" ]; then echo "ok: $title"; else
+    echo "FALHOU: $title (esperado $want, veio $got)"
+    sed 's/^/    /' "$tmp/reuse.err"
+    failures=$((failures + 1))
+  fi
+}
+stdout_is() {
+  if [ "$(cat "$tmp/reuse.out")" = "$1" ]; then echo "ok: stdout é '$1'"; else
+    echo "FALHOU: stdout devia ser '$1' e é '$(cat "$tmp/reuse.out")'"
+    failures=$((failures + 1))
+  fi
+}
+stderr_has() {
+  if grep -qF -- "$1" "$tmp/reuse.err"; then echo "ok: stderr diz '$1'"; else
+    echo "FALHOU: stderr não diz '$1'"
+    failures=$((failures + 1))
+  fi
+}
+stderr_lacks() {
+  if grep -qF -- "$1" "$tmp/reuse.err"; then
+    echo "FALHOU: stderr diz '$1'"
+    failures=$((failures + 1))
+  else echo "ok: stderr não diz '$1'"; fi
+}
+calls_are() {
+  if [ "$(cat "$tmp/fixtures/docker-calls" 2>/dev/null)" = "$1" ]; then echo "ok: $2"; else
+    echo "FALHOU: $2; chamadas: $(cat "$tmp/fixtures/docker-calls" 2>/dev/null)"
+    failures=$((failures + 1))
+  fi
+}
+
+fixtures
+reuse_check 0 "acha: sai com zero" "$img" v1 "$hex"
+stdout_is hit
+calls_are "pull $img:in-$hex
+tag $img:in-$hex $img:v1" "acha: pull e depois tag, com os argumentos exatos"
+stderr_lacks "reuse-image:"
+
+fixtures
+PULL_ERROR="Error response from daemon: manifest unknown" reuse_check 0 "não acha (manifest unknown): sai com zero" "$img" v1 "$hex"
+stdout_is miss
+stderr_lacks "reuse-image:"
+stderr_has "manifest unknown"
+calls_are "pull $img:in-$hex" "não acha: tag nunca é chamado"
+
+fixtures
+PULL_ERROR="Error: Image NOT FOUND" reuse_check 0 "não acha (not found, em maiúsculas)" "$img" v1 "$hex"
+stdout_is miss
+stderr_lacks "reuse-image:"
+
+fixtures
+PULL_ERROR="unauthorized: denied" reuse_check 0 "falha por outro motivo: sai com zero" "$img" v1 "$hex"
+stdout_is miss
+stderr_has "reuse-image: a busca falhou por outro motivo"
+stderr_has "unauthorized: denied"
+calls_are "pull $img:in-$hex" "outro motivo: tag nunca é chamado"
+
+fixtures
+TAG_FAIL=1 reuse_check 1 "tag que falha depois do pull acha: sai com erro" "$img" v1 "$hex"
+stdout_is ""
+
+reuse_check 2 "recusa soma curta" "$img" v1 abc
+reuse_check 2 "recusa soma em maiúsculas" "$img" v1 "$(printf 'A%.0s' $(seq 64))"
+reuse_check 2 "recusa imagem com marca" "$img:x" v1 "$hex"
+reuse_check 2 "recusa imagem com opção" "-x" v1 "$hex"
+reuse_check 2 "recusa marca com espaço" "$img" "a b" "$hex"
+reuse_check 2 "recusa menos de três argumentos" "$img" v1
+stderr_has "reuse-image:"
+fixtures
+reuse_check 2 "recusa argumento ruim" "$img" "-x" "$hex"
+calls_are "" "argumento ruim: o docker nem é chamado"
+if ls "$tmp"/pull.err "${TMPDIR:-/tmp}"/pull.err >/dev/null 2>&1; then
+  echo "FALHOU: sobrou pull.err"
+  failures=$((failures + 1))
+fi
+
 if [ "$failures" -ne 0 ]; then
   echo "testes: $failures falha(s)"
   exit 1

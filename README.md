@@ -24,8 +24,8 @@ serviço segue o padrão de observabilidade.
   `COPY --from`, por `RUN --mount` ou pela linha `# syntax=`.
 - Imagem sem `USER`, com `USER 0` ou com usuário por nome (`USER nonroot`).
 - Vulnerabilidade crítica com correção publicada.
-- Entrada fora do formato: nome de imagem, marca, argumento de construção, serviço,
-  ambiente e repositório de estado são conferidos antes de qualquer uso.
+- Entrada fora do formato: nome de imagem, marca, argumento de construção, `reuse_paths`,
+  serviço, ambiente e repositório de estado são conferidos antes de qualquer uso.
 
 ## Como um produto chama
 
@@ -73,7 +73,7 @@ por aqui: é promoção por PR no repositório de estado.
 | `image` | obrigatória | Nome da imagem, com o registro e sem marca |
 | `tag` | obrigatória | Marca publicada. A implantação usa o digest |
 | `build_args` | vazio | Argumentos de construção, um `NOME=valor` por linha |
-| `reuse_paths` | vazio | Caminhos de que a imagem é feita, um por linha, relativos à raiz. Vazio, sempre constrói. Ver [Reaproveitar a imagem](#reaproveitar-a-imagem) |
+| `reuse_paths` | vazio | Existe desde a `v2.0.0`. Caminhos de que a imagem é feita, um por linha, relativos à raiz. Vazio, sempre constrói. Ver [Reaproveitar a imagem](#reaproveitar-a-imagem) |
 | `service` | vazio | Nome do serviço no repositório de estado |
 | `env` | `stg` | Ambiente da implantação |
 | `state_repository` | vazio | Repositório de estado, como `<dono>/<nome>` |
@@ -91,33 +91,47 @@ prática isso é o `ghcr.io`, com `packages: write` no job que chama.
 
 ### Reaproveitar a imagem
 
-Serve a um serviço cuja imagem muda pouco: um commit que não toca nos arquivos de que
-ela é feita não precisa de uma imagem nova. Com `reuse_paths` preenchida e `push`
-ligado, o workflow soma o conteúdo do Dockerfile e dos caminhos listados (os arquivos
-rastreados, do commit que está sendo construído) e procura no registro a marca
-`in-<soma>`.
+Serve a um serviço cuja imagem muda pouco: um commit que não toca no que a imagem é
+feita não precisa de uma imagem nova. Com `reuse_paths` preenchida e `push` ligado, o
+workflow soma o Dockerfile, os arquivos rastreados dos caminhos listados, o `context` e
+os `build_args`, e procura no registro a marca `in-<soma>`.
 
 ```yaml
     with:
+      context: services/api
       reuse_paths: |
         services/api
         packages/shared
+        .dockerignore
 ```
 
-- **Quem chama lista todos os caminhos de que a imagem é feita.** Um caminho esquecido
-  não entra na soma, e uma mudança nele reaproveita uma imagem velha. A lista é
-  responsabilidade de quem chama; o workflow só confere que cada caminho existe no
-  repositório e recusa o que não é caminho relativo.
+- **Quem chama lista tudo de que a imagem é feita.** Só o Dockerfile entra sozinho: o
+  diretório de contexto não entra, e o exemplo o traz na lista. O `.dockerignore` e o
+  `<Dockerfile>.dockerignore` entram na lista quando existem. Um caminho esquecido não
+  entra na soma, e uma mudança nele reaproveita uma imagem velha: a lista é
+  responsabilidade de quem chama. O workflow só confere que cada caminho tem arquivo
+  rastreado e recusa o que não é caminho relativo.
+- **O que faz a soma.** O Dockerfile, os caminhos listados, o `context` e os
+  `build_args`. Quem passa como argumento algo que muda a cada execução (um commit, uma
+  data) nunca reaproveita. O workflow já grava o commit na etiqueta
+  `org.opencontainers.image.revision`, então o commit não precisa ser argumento. A
+  imagem reaproveitada guarda a etiqueta da execução que a construiu.
 - **Duas marcas.** `<tag>` é a que a implantação conhece. `in-<soma>` guarda a imagem
   das entradas: quando a busca acha, a imagem achada recebe também a `<tag>` e é
   publicada de novo sob ela; quando não acha, o workflow constrói como sempre e publica
-  as duas.
+  as duas. `in-` seguido de 64 dígitos hexadecimais é reservado: como `tag`, é recusado.
 - **A imagem reaproveitada é conferida e varrida** como uma nova. Uma imagem publicada
-  há semanas pode ter ganhado vulnerabilidade conhecida desde então.
-- **`build_args` não entram na soma.** Um argumento com o commit mudaria a soma a cada
-  push e anularia o reaproveitamento. A consequência: a imagem reaproveitada leva os
-  argumentos, e a etiqueta `org.opencontainers.image.revision`, da execução que a
-  construiu, e não os do commit atual.
+  há semanas pode ter ganhado vulnerabilidade conhecida desde então. A conferência e a
+  varredura não detectam uma imagem plantada.
+- **`in-<soma>` é uma marca mutável no pacote do produto.** Quem pode escrever no pacote
+  pode pôr uma imagem sob ela, e uma execução seguinte a publica, sob um commit revisado,
+  e pede a implantação dela. Portanto escrever no pacote equivale a escolher o que vai
+  para o ar: só o workflow do ramo que implanta deve ter essa permissão, e um pull
+  request nunca roda com `push` ligado.
+- **Refazer sem mudar os arquivos.** Mude um argumento de construção (por exemplo
+  `REBUILD=<n>`): ele está na soma. Rodar uma vez com `reuse_paths` vazia não troca a
+  `in-<soma>`. Isso é preciso quando uma imagem reaproveitada passa a falhar na
+  varredura: ela continua falhando até a soma mudar.
 - **Precisa de `push`.** Sem ele não há registro de onde reaproveitar: a entrada é
   ignorada, o resumo diz isso e a imagem é construída.
 - Uma soma que não se calcula (caminho sem arquivo rastreado, por exemplo) derruba o

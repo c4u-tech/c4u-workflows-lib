@@ -5,7 +5,11 @@
 # ser construída de novo. A ordem dos caminhos não conta; qual argumento é o Dockerfile
 # conta. Arquivo não rastreado dentro de um caminho não entra na soma: ela descreve um
 # checkout limpo.
-# Uso: input-sum.sh <dockerfile> <caminho>...
+# Uso: input-sum.sh [--extra <texto>]... <dockerfile> <caminho>...
+# Cada --extra, só antes dos argumentos posicionais, põe na soma um registro de texto
+# (depois do Dockerfile e antes dos arquivos), na ordem dada: serve a entradas que não
+# são arquivos, como o contexto e os argumentos de construção. O texto vale como bytes;
+# nunca é caminho nem é executado. Um ./ na frente de um argumento posicional é tirado.
 # Roda na raiz de um repositório git. Imprime 64 dígitos hexadecimais.
 # Recusa (código 2) argumento absoluto, com ".." ou começando por "-"; argumento sem
 # nenhum arquivo rastreado; e arquivo rastreado com mudança não commitada, porque a
@@ -18,6 +22,22 @@ fail() {
   echo "input-sum: $*" >&2
   exit 2
 }
+
+extras=()
+while [ "$#" -gt 0 ] && [ "$1" = "--extra" ]; do
+  [ "$#" -ge 2 ] || fail "--extra pede um valor"
+  extras+=("$2")
+  shift 2
+done
+
+# Um ./ na frente (repetido) não muda o caminho; "." sozinho continua sendo ".".
+args=()
+for arg in "$@"; do
+  while [[ "$arg" == ./* ]]; do arg="${arg#./}"; done
+  [ -n "$arg" ] || arg="."
+  args+=("$arg")
+done
+set -- ${args[@]+"${args[@]}"}
 
 if [ "$#" -lt 2 ]; then
   fail "uso: input-sum.sh <dockerfile> <caminho>..."
@@ -55,6 +75,9 @@ list="$(mktemp)"
 trap 'rm -f "$list"' EXIT
 {
   printf 'dockerfile\0%s\0' "$1"
+  for extra in ${extras[@]+"${extras[@]}"}; do
+    printf 'extra\0%s\0' "$extra"
+  done
   git -c core.quotePath=false ls-files -s -z -- "$@"
 } >"$list"
 
