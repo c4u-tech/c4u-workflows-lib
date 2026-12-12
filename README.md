@@ -10,10 +10,11 @@ serviço segue o padrão de observabilidade.
 | Passo | O que faz |
 | :--- | :--- |
 | Conferir o Dockerfile | Toda imagem trazida de um registro vem por digest (`@sha256:`): em `FROM`, em `COPY --from`, em `RUN --mount` e na linha `# syntax=` |
+| Reaproveitar | Só com `reuse_paths` e `push`: soma o conteúdo de que a imagem é feita e, se já há uma imagem publicada com essa soma, construída e atestada por este workflow no mesmo ref, usa-a no lugar da construção. Ver [Reaproveitar a imagem](#reaproveitar-a-imagem) |
 | Construir | `docker build`, com os argumentos de quem chama. O commit de origem é gravado na etiqueta `org.opencontainers.image.revision` pelo workflow: o Dockerfile não precisa colaborar |
 | Conferir a imagem | O usuário declarado é um número, e não é zero |
-| Varrer | Vulnerabilidades conhecidas, com o grype baixado por soma fixada. Falha em vulnerabilidade crítica que já tem correção |
-| Publicar | `docker push`, e a leitura do digest |
+| Varrer | Também a imagem reaproveitada. Vulnerabilidades conhecidas, com o grype baixado por soma fixada. Falha em vulnerabilidade crítica que já tem correção |
+| Publicar | `docker push`, e a leitura do digest. Com `reuse_paths`, a imagem construída ganha uma atestação de procedência e, depois dela, a marca `in-<soma>` |
 | Pedir | Dispara o workflow `deploy.yml` no ramo `main` do repositório de estado, com o token de um aplicativo do GitHub |
 | Esperar | Acompanha a execução disparada e termina com o resultado dela |
 
@@ -23,8 +24,8 @@ serviço segue o padrão de observabilidade.
   `COPY --from`, por `RUN --mount` ou pela linha `# syntax=`.
 - Imagem sem `USER`, com `USER 0` ou com usuário por nome (`USER nonroot`).
 - Vulnerabilidade crítica com correção publicada.
-- Entrada fora do formato: nome de imagem, marca, argumento de construção, serviço,
-  ambiente e repositório de estado são conferidos antes de qualquer uso.
+- Entrada fora do formato: nome de imagem, marca, argumento de construção, `reuse_paths`,
+  serviço, ambiente e repositório de estado são conferidos antes de qualquer uso.
 
 ## Como um produto chama
 
@@ -55,6 +56,8 @@ jobs:
 
 Um job por serviço. A chamada é fixada por commit, com a versão no comentário, e o
 Dependabot do produto (ecossistema `github-actions`) abre o PR quando sai versão nova.
+Com `reuse_paths`, o job dá também `attestations: write`: ver
+[Reaproveitar a imagem](#reaproveitar-a-imagem).
 
 ### Ramos
 
@@ -72,6 +75,7 @@ por aqui: é promoção por PR no repositório de estado.
 | `image` | obrigatória | Nome da imagem, com o registro e sem marca |
 | `tag` | obrigatória | Marca publicada. A implantação usa o digest |
 | `build_args` | vazio | Argumentos de construção, um `NOME=valor` por linha |
+| `reuse_paths` | vazio | Existe desde a `v2.0.0`. Caminhos de que a imagem é feita, um por linha, relativos à raiz. Vazio, sempre constrói. Ver [Reaproveitar a imagem](#reaproveitar-a-imagem) |
 | `service` | vazio | Nome do serviço no repositório de estado |
 | `env` | `stg` | Ambiente da implantação |
 | `state_repository` | vazio | Repositório de estado, como `<dono>/<nome>` |
@@ -87,6 +91,109 @@ Saída: `digest`.
 O registro é o primeiro trecho de `image`, e o login usa o token do próprio job. Na
 prática isso é o `ghcr.io`, com `packages: write` no job que chama.
 
+### Reaproveitar a imagem
+
+Serve a um serviço cuja imagem muda pouco: um commit que não toca no que a imagem é
+feita não precisa de uma imagem nova. Com `reuse_paths` preenchida e `push` ligado, o
+workflow soma o Dockerfile, os arquivos rastreados dos caminhos listados, o `context` e
+os `build_args`, e procura no registro a marca `in-<soma>`.
+
+```yaml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    with:
+      context: services/api
+      reuse_paths: |
+        services/api
+        packages/shared
+        .dockerignore
+```
+
+- **Quem chama lista tudo de que a imagem é feita.** Só o Dockerfile entra sozinho: o
+  diretório de contexto não entra, e o exemplo o traz na lista. O `.dockerignore` e o
+  `<Dockerfile>.dockerignore` entram na lista quando existem. Um caminho esquecido não
+  entra na soma, e uma mudança nele reaproveita uma imagem velha: a lista é
+  responsabilidade de quem chama. O workflow só confere que cada caminho tem arquivo
+  rastreado e recusa o que não é caminho relativo.
+- **O que faz a soma.** O Dockerfile, os caminhos listados, o `context` e os
+  `build_args`. Quem passa como argumento algo que muda a cada execução (um commit, uma
+  data) nunca reaproveita. O workflow já grava o commit na etiqueta
+  `org.opencontainers.image.revision`, então o commit não precisa ser argumento. A
+  imagem reaproveitada guarda a etiqueta da execução que a construiu.
+- **Duas marcas.** `<tag>` é a que a implantação conhece. `in-<soma>` guarda a imagem
+  das entradas: quando a busca acha, a imagem achada recebe também a `<tag>` e é
+  publicada de novo sob ela; quando não acha ou recusa, o workflow constrói como sempre,
+  publica a `<tag>` e, se a atestação da imagem nova dá certo, também a `in-<soma>`.
+  `in-` seguido de 64 dígitos hexadecimais é reservado: com `reuse_paths`, uma `tag` desse
+  formato é recusada; sem `reuse_paths`, o workflow não confere, e quem chama não deve
+  publicar uma `tag` assim.
+- **O que é conferido antes de reaproveitar.** A imagem achada sob `in-<soma>` só é
+  usada se as duas coisas valem: a etiqueta `tech.coding4u.input-sum` dela é a soma
+  buscada; e o digest dela tem uma atestação de procedência assinada por este
+  workflow, feita no mesmo repositório e no mesmo ref da execução atual (o
+  `GITHUB_REF`, como `refs/heads/stg`). A conferência é feita com
+  `gh attestation verify`, sobre o digest, e não sobre a marca. Qualquer recusa,
+  inclusive uma falha da própria conferência ou um `gh` que não responde em dois
+  minutos, quer dizer construir: o job não falha por isso, e
+  o resumo diz qual conferência recusou a imagem. O job falha, sim, com argumento fora
+  do formato, com um `REUSE_IMAGE_GH_TIMEOUT` inválido no ambiente do runner, com um
+  veredito ilegível da busca, com uma marca local que não pôde ser dada à imagem
+  conferida e com um digest publicado diferente do conferido. Quem chama em runner do
+  GitHub não provoca nem o `REUSE_IMAGE_GH_TIMEOUT` inválido nem o veredito ilegível. O
+  digest publicado é o que o próprio `docker push` informa, e o job confere que o
+  digest entregue à implantação é o conferido.
+- **Mesmo ref, e não só mesmo ramo.** Quem chama em push num ramo reaproveita o que
+  foi feito nesse ramo. Quem chama em push de etiqueta (`refs/tags/v1.2.3`) não
+  reaproveita de uma etiqueta para outra, porque cada etiqueta é um ref diferente; só
+  uma execução repetida na mesma etiqueta reaproveita.
+- **A imagem reaproveitada é conferida e varrida** como uma nova. Uma imagem publicada
+  há semanas pode ter ganhado vulnerabilidade conhecida desde então.
+- **`in-<soma>` continua sendo uma marca mutável no pacote do produto**, mas uma imagem
+  posta nela por outro caminho é recusada: sem a atestação deste workflow, do mesmo
+  repositório e do mesmo ref, ela não passa; e uma imagem atestada de verdade, mas
+  feita de outras entradas, não tem a etiqueta da soma buscada. O que sobra:
+  - quem pode rodar este workflow com `push` ligado no ramo que implanta já escolhe o
+    que vai para o ar, com ou sem reaproveitamento. Um pull request roda sob
+    `refs/pull/<n>/merge`, então o que ele atesta não é aceito no ramo;
+  - um chamador que expõe entradas de `workflow_dispatch` que chegam a `image`,
+    `context` ou `build_args` deixa quem pode disparar o workflow escolhê-las no ref
+    que implanta;
+  - rodar de novo uma execução antiga no ref que implanta constrói e implanta de novo
+    um commit antigo, já revisado. Isso já era assim antes do reaproveitamento;
+  - podem existir duas imagens legítimas com a mesma soma (por exemplo, depois de o
+    serviço de atestações ficar fora do ar), e a `in-<soma>` pode voltar a apontar para
+    a mais velha: mesmas entradas, talvez camadas mais velhas que não se reproduzem, e
+    ainda assim varrida;
+  - um runner próprio (`runner`) é de confiança para o que constrói: a atestação diz
+    onde e por qual workflow a imagem foi feita, e não que a máquina era honesta;
+  - a conferência depende do serviço de atestações do GitHub. Fora do ar, a imagem é
+    construída, e não reaproveitada;
+  - um repositório público assina na instância pública do Sigstore, que publica num
+    registro de transparência público o repositório, o workflow, o ref e o digest.
+- **O que é preciso.** O job que chama dá `attestations: write`, além das permissões de
+  sempre. As atestações de artefato existem em repositório público em todos os planos
+  atuais, e em repositório privado ou interno só no GitHub Enterprise Cloud. Num
+  repositório privado fora desse plano, deixe `reuse_paths` vazia. Se ela estiver
+  preenchida ali, a imagem é construída e publicada sob a `<tag>`, a atestação falha
+  depois da publicação e o job segue, com um aviso, para a implantação; a marca
+  `in-<soma>` não é publicada, e cada execução constrói de novo. O runner precisa de
+  um `gh` recente, que aceite `--signer-workflow`, `--source-ref` e `--limit` em
+  `gh attestation verify`, e do `timeout`. Os runners do GitHub têm os dois.
+- **Imagens publicadas antes desta versão** não têm atestação nem etiqueta: a primeira
+  execução depois da atualização constrói de novo, e daí em diante reaproveita.
+- **Refazer sem mudar os arquivos.** Mude um argumento de construção (por exemplo
+  `REBUILD=<n>`): ele está na soma. Rodar uma vez com `reuse_paths` vazia não troca a
+  `in-<soma>`. Isso é preciso quando uma imagem reaproveitada passa a falhar na
+  varredura: ela continua falhando até a soma mudar.
+- **Precisa de `push`.** Sem ele não há registro de onde reaproveitar: a entrada é
+  ignorada, o resumo diz isso e a imagem é construída.
+- Uma soma que não se calcula (caminho sem arquivo rastreado, por exemplo) derruba o
+  job. Uma busca que falha por outro motivo que não a ausência da imagem leva à
+  construção, com um aviso no resumo.
+
 ### O aplicativo que pede a implantação
 
 Um aplicativo do GitHub com uma permissão só, Actions com leitura e escrita, instalado
@@ -95,9 +202,21 @@ repositório e a essa permissão: dispara workflow, e não lê nem escreve conte
 
 ### O que o runner precisa ter
 
-Linux em `amd64`, com `docker`, `git`, `curl`, `node`, `tar` e `sha256sum`. Os runners
-do GitHub têm todos. A varredura usa um pacote fixado por soma, que só existe aqui
-para `amd64`: noutra arquitetura o passo recusa, com o motivo.
+Linux em `amd64`, com `docker`, `git`, `curl`, `node`, `tar` e `sha256sum`; com
+`reuse_paths`, também o `timeout` e um `gh` recente, que aceite `--signer-workflow`,
+`--source-ref` e `--limit`. Os runners do GitHub têm todos. A varredura usa um pacote fixado
+por soma, que só existe aqui para `amd64`: noutra arquitetura o passo recusa, com o
+motivo.
+
+O job guarda a credencial do registro numa pasta de configuração do Docker só dele
+(`DOCKER_CONFIG`, dentro do `RUNNER_TEMP`), apagada no fim, e não na `~/.docker` do
+usuário do runner: dois jobs ao mesmo tempo no mesmo runner não leem o token um do outro,
+e o `docker logout` de um não derruba o login do outro. Por isso, num runner próprio, o
+plugin `buildx` do Docker tem de estar instalado para todos os usuários (como em
+`/usr/libexec/docker/cli-plugins`), e não em `~/.docker/cli-plugins`, e o contexto atual
+do Docker tem de ser o `default`; senão o job para logo no começo, com o motivo. Isso não
+isola o daemon: as imagens, os contêineres e o cache de construção continuam
+compartilhados entre os jobs da mesma máquina.
 
 ## O que o `check-observability.yml` faz
 

@@ -4,11 +4,13 @@ name: build-image
 # ao repositório de estado. É chamado com `uses:` pelo repositório do produto, uma
 # vez por serviço.
 #
-# Quem chama dá as permissões do job: contents: read, packages: write e
-# id-token: write. A última serve só para este workflow descobrir em que commit ele
-# mesmo está, e buscar os próprios scripts nesse commit.
+# Quem chama dá as permissões do job: contents: read, packages: write, id-token: write
+# e, com reuse_paths, attestations: write. O id-token serve para este workflow
+# descobrir em que commit ele mesmo está, e buscar os próprios scripts nesse commit, e
+# para assinar a atestação. Este workflow não declara permissões: uma declarada aqui e
+# não dada por quem chama faria a execução falhar antes de começar, mesmo sem uso.
 #
-# Só duas ações, as duas do GitHub e fixadas por commit. O resto são comandos do
+# Só três ações, as três do GitHub e fixadas por commit. O resto são comandos do
 # Docker, curl e um binário conferido por soma. Nenhuma entrada é interpolada num
 # comando: todas chegam por variável de ambiente e são conferidas antes do uso.
 on:
@@ -32,6 +34,10 @@ on:
         required: true
       build_args:
         description: Argumentos de construção, um NOME=valor por linha
+        type: string
+        default: ''
+      reuse_paths:
+        description: Caminhos de que a imagem é feita, um por linha, relativos à raiz. Com push, reaproveita a imagem já publicada de entradas iguais. Vazio, sempre constrói
         type: string
         default: ''
       service:
@@ -93,6 +99,9 @@ jobs:
     steps:
       - name: conferir as entradas
         id: inputs
+        env:
+          REUSE_PATHS: ${{ inputs.reuse_paths }}
+          PUSH: ${{ inputs.push }}
         run: |
           refuse() {
             echo "::error::$1"
@@ -108,9 +117,25 @@ jobs:
             [ -z "$line" ] && continue
             [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || refuse "build_args: cada linha é NOME=valor"
           done <<<"$BUILD_ARGS"
+          requested=false
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            [[ "$line" =~ $path && "$line" != *..* ]] || refuse "reuse_paths: cada linha é um caminho relativo à raiz, sem .."
+            requested=true
+          done <<<"$REUSE_PATHS"
+          reuse=false
+          if [ "$requested" = true ]; then
+            [[ "$TAG" =~ ^in-[0-9a-f]{64}$ ]] && refuse "tag inválida: in- seguido de 64 dígitos hexadecimais é reservada ao reaproveitamento"
+            if [ "$PUSH" = true ]; then
+              reuse=true
+            else
+              echo "reuse_paths ignorada: sem push não há registro de onde reaproveitar" >>"$GITHUB_STEP_SUMMARY"
+            fi
+          fi
           {
             echo "dockerfile=$dockerfile"
             echo "registry=${IMAGE%%/*}"
+            echo "reuse=$reuse"
           } >>"$GITHUB_OUTPUT"
 
       # Os scripts moram no repositório deste workflow, e não no de quem chama. O
@@ -154,6 +179,14 @@ jobs:
           mv .build-image/scripts "$RUNNER_TEMP/build-image/scripts"
           rm -rf .build-image
 
+      # Antes de qualquer comando do Docker: o token do docker login fica numa pasta só
+      # deste job, e não na ~/.docker do usuário do runner, que outro job ao mesmo tempo
+      # leria e de que sairia. O docker build usa o buildx, que tem de ser achado sem
+      # a ~/.docker.
+      - name: dar ao job a própria configuração do Docker
+        run: |
+          "$RUNNER_TEMP/build-image/scripts/docker-config.sh" buildx
+
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -165,15 +198,89 @@ jobs:
         run: |
           "$RUNNER_TEMP/build-image/scripts/check-dockerfile.sh" "$DOCKERFILE_PATH"
 
-      - name: construir
+      # Com reuse_paths e push: a soma das entradas, o registro e a busca da imagem de
+      # entradas iguais, nesta ordem. A soma que falha derruba o job: quem pediu o
+      # reaproveitamento com um caminho errado não o perde em silêncio. Qualquer falha
+      # do pull leva à construção; só a que não é "não encontrada" ganha um aviso. O
+      # contexto e os argumentos de construção entram na soma, além dos arquivos. A
+      # imagem achada só é aceita com a etiqueta da soma e com a atestação de
+      # procedência deste workflow, do mesmo repositório e do mesmo ref; recusada, é
+      # construída, com um aviso. O job só falha aqui com argumento fora do formato, com
+      # um REUSE_IMAGE_GH_TIMEOUT inválido, com um veredito ilegível ou com a marca
+      # local que não pôde ser dada à imagem conferida. Quem chama em runner do GitHub
+      # não provoca nem o REUSE_IMAGE_GH_TIMEOUT inválido nem o veredito ilegível.
+      - name: somar as entradas
+        id: sum
+        if: steps.inputs.outputs.reuse == 'true'
         env:
           DOCKERFILE_PATH: ${{ steps.inputs.outputs.dockerfile }}
+          REUSE_PATHS: ${{ inputs.reuse_paths }}
+        run: |
+          paths=()
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            paths+=("$line")
+          done <<<"$REUSE_PATHS"
+          sum="$("$RUNNER_TEMP/build-image/scripts/input-sum.sh" \
+            --extra "context=$CONTEXT" --extra "build_args=$BUILD_ARGS" \
+            "$DOCKERFILE_PATH" "${paths[@]}")"
+          [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::soma das entradas ilegível"; exit 1; }
+          echo "sum=$sum" >>"$GITHUB_OUTPUT"
+
+      - name: entrar no registro para reaproveitar
+        if: steps.inputs.outputs.reuse == 'true'
+        env:
+          TOKEN: ${{ github.token }}
+          REGISTRY: ${{ steps.inputs.outputs.registry }}
+        run: printf '%s' "$TOKEN" | docker login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: buscar a imagem de entradas iguais
+        id: reuse
+        if: steps.inputs.outputs.reuse == 'true'
+        env:
+          SUM: ${{ steps.sum.outputs.sum }}
+          SIGNER_REPOSITORY: ${{ steps.self.outputs.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          errors="$(mktemp)"
+          trap 'rm -f "$errors"' EXIT
+          verdict="$("$RUNNER_TEMP/build-image/scripts/reuse-image.sh" \
+            "$IMAGE" "$TAG" "$SUM" "$GITHUB_REPOSITORY" "$SIGNER_REPOSITORY" "$GITHUB_REF" 2>"$errors")" || { cat "$errors"; exit 1; }
+          cat "$errors"
+          [[ "$verdict" == miss || "$verdict" =~ ^hit\ sha256:[0-9a-f]{64}$ ]] || { echo "::error::veredito da busca ilegível"; exit 1; }
+          if grep -q '^reuse-image: a busca falhou por outro motivo$' "$errors"; then
+            echo "Aviso: a busca da imagem de entradas iguais falhou por outro motivo que não a ausência dela; a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
+          fi
+          if grep -q '^reuse-image: recusada: ' "$errors"; then
+            echo "Aviso: a imagem sob in-$SUM foi recusada ($(grep -m 1 '^reuse-image: recusada: ' "$errors" | sed 's/^reuse-image: recusada: //')); a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
+          fi
+          # As linhas que o script escreve começam com reuse-image:; as das ferramentas,
+          # com "| ". O motivo da recusa no resumo vem sempre do script.
+          if [ "$verdict" = miss ]; then
+            echo "hit=false" >>"$GITHUB_OUTPUT"
+          else
+            {
+              echo "hit=true"
+              echo "verified=${verdict#hit }"
+            } >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: construir
+        if: steps.reuse.outputs.hit != 'true'
+        env:
+          DOCKERFILE_PATH: ${{ steps.inputs.outputs.dockerfile }}
+          REUSE: ${{ steps.inputs.outputs.reuse }}
+          SUM: ${{ steps.sum.outputs.sum }}
         run: |
           args=()
           while IFS= read -r line; do
             [ -z "$line" ] && continue
             args+=(--build-arg "$line")
           done <<<"$BUILD_ARGS"
+          # A soma fica na configuração da imagem, e a atestação do digest a cobre.
+          if [ "$REUSE" = true ]; then
+            args+=(--label "tech.coding4u.input-sum=$SUM")
+          fi
           docker build --pull \
             -f "$DOCKERFILE_PATH" \
             "${args[@]}" \
@@ -193,7 +300,7 @@ jobs:
           "$RUNNER_TEMP/build-image/bin/grype" "docker:$IMAGE:$TAG" --fail-on critical --only-fixed
 
       - name: entrar no registro
-        if: inputs.push
+        if: inputs.push && steps.inputs.outputs.reuse != 'true'
         env:
           TOKEN: ${{ github.token }}
           REGISTRY: ${{ steps.inputs.outputs.registry }}
@@ -202,20 +309,82 @@ jobs:
       - name: publicar
         id: push
         if: inputs.push
+        env:
+          REUSE: ${{ steps.inputs.outputs.reuse }}
+          HIT: ${{ steps.reuse.outputs.hit }}
+          VERIFIED: ${{ steps.reuse.outputs.verified }}
+          SUM: ${{ steps.sum.outputs.sum }}
         run: |
-          docker push "$IMAGE:$TAG"
-          digest="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$TAG" | grep -F "$IMAGE@" | head -n 1)"
-          digest="${digest##*@}"
+          # O digest vem da saída do próprio push. Com hit, ele tem de ser o conferido.
+          expected=""
+          [ "$HIT" = true ] && expected="$VERIFIED"
+          status=0
+          digest="$("$RUNNER_TEMP/build-image/scripts/push-image.sh" "$IMAGE" "$TAG" ${expected:+"$expected"})" || status=$?
+          case "$status" in
+            0) ;;
+            3) echo "::error::não foi possível ler o digest publicado"; exit 1 ;;
+            4) echo "::error::o digest publicado não é o da procedência conferida ($VERIFIED); a implantação não é pedida"; exit 1 ;;
+            *) echo "::error::a publicação falhou"; exit 1 ;;
+          esac
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::não foi possível ler o digest publicado"; exit 1; }
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
-          echo "Publicada: $IMAGE@$digest" >>"$GITHUB_STEP_SUMMARY"
+          if [ "$REUSE" != true ]; then
+            echo "Publicada: $IMAGE@$digest" >>"$GITHUB_STEP_SUMMARY"
+          elif [ "$HIT" = true ]; then
+            echo "Reaproveitada: $IMAGE@$digest (entradas in-$SUM)" >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "Construída: $IMAGE@$digest (entradas in-$SUM)" >>"$GITHUB_STEP_SUMMARY"
+          fi
 
-      # O runner pode ser persistente: a credencial não fica no disco dele.
+      # A imagem construída com reuse_paths ganha a atestação de procedência, guardada
+      # na API de atestações do GitHub, e só depois a marca in-<soma>. A imagem
+      # reaproveitada já foi atestada quando foi construída. Uma atestação que falha
+      # (repositório privado fora do GitHub Enterprise Cloud, permissão
+      # attestations: write que falta) não derruba o job: a imagem já publicada segue
+      # para a implantação, e a in-<soma> não é publicada, porque nenhuma execução
+      # seguinte a aceitaria.
+      # v4.2.2
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        id: attest
+        if: inputs.push && steps.inputs.outputs.reuse == 'true' && steps.reuse.outputs.hit != 'true'
+        continue-on-error: true
+        with:
+          subject-name: ${{ inputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: false
+
+      - name: marcar as entradas
+        if: inputs.push && steps.inputs.outputs.reuse == 'true' && steps.reuse.outputs.hit != 'true'
+        env:
+          ATTESTED: ${{ steps.attest.outcome }}
+          SUM: ${{ steps.sum.outputs.sum }}
+        run: |
+          if [ "$ATTESTED" != success ]; then
+            echo "::warning::a atestação de procedência falhou; a marca in-<soma> não foi publicada e a próxima execução constrói de novo"
+            echo "Aviso: a atestação de procedência falhou; in-$SUM não foi publicada, e o reaproveitamento não acontece até ela funcionar" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          docker tag "$IMAGE:$TAG" "$IMAGE:in-$SUM"
+          docker push "$IMAGE:in-$SUM"
+
+      # O runner pode ser persistente: a credencial não fica no disco dele. Só a
+      # configuração do job: sem ela, o docker logout tiraria o login de outro job.
       - name: sair do registro
         if: always() && inputs.push
         env:
           REGISTRY: ${{ steps.inputs.outputs.registry }}
-        run: docker logout "$REGISTRY"
+        run: |
+          case "${DOCKER_CONFIG:-}" in
+            "$RUNNER_TEMP"/docker-config.*) docker logout "$REGISTRY" ;;
+          esac
+
+      # Depois do último comando do Docker. Só a pasta criada por este job.
+      - name: apagar a configuração do Docker do job
+        if: always()
+        run: |
+          case "${DOCKER_CONFIG:-}" in
+            "$RUNNER_TEMP"/docker-config.*) rm -rf "$DOCKER_CONFIG" ;;
+          esac
 
       - name: conferir o destino do pedido
         id: state

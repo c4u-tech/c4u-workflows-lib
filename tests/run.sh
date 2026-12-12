@@ -560,6 +560,548 @@ if [ -e "$tmp/fixtures/dispatch-args" ]; then
   failures=$((failures + 1))
 fi
 
+echo "== input-sum"
+input_sum="$root/scripts/input-sum.sh"
+repo="$tmp/sumrepo"
+mkdir -p "$repo/app/src" "$repo/other"
+git -C "$repo" init -q
+git -C "$repo" config user.name "Teste"
+git -C "$repo" config user.email "teste@example.test"
+git -C "$repo" config commit.gpgsign false
+echo "FROM scratch" >"$repo/Dockerfile"
+echo "um" >"$repo/app/src/a.txt"
+echo "dois" >"$repo/app/b.txt"
+echo "fora" >"$repo/other/c.txt"
+git -C "$repo" add -A
+git -C "$repo" commit -q -m inicial
+# Roda o script na raiz do repositório de teste.
+in_dir() ( cd "$1" && shift && "$@" )
+in_repo() { in_dir "$repo" "$@"; }
+sum_of() { in_repo "$input_sum" "$@" 2>/dev/null; }
+commit_all() { git -C "$repo" add -A && git -C "$repo" commit -q -m "$1"; }
+differs() {
+  if [ "$1" != "$2" ]; then echo "ok: $3"; else
+    echo "FALHOU: $3"
+    failures=$((failures + 1))
+  fi
+}
+same() {
+  if [ "$1" = "$2" ]; then echo "ok: $3"; else
+    echo "FALHOU: $3"
+    failures=$((failures + 1))
+  fi
+}
+
+base="$(sum_of Dockerfile app)"
+if [[ "$base" =~ ^[0-9a-f]{64}$ ]]; then echo "ok: imprime 64 dígitos hexadecimais"; else
+  echo "FALHOU: imprime 64 dígitos hexadecimais (veio '$base')"
+  failures=$((failures + 1))
+fi
+expect 0 "uma soma sai com zero" in_repo "$input_sum" Dockerfile app
+same "$base" "$(sum_of Dockerfile app)" "a mesma árvore dá a mesma soma"
+same "$base" "$(sum_of Dockerfile app/src app/b.txt)" "dividir o caminho em arquivos dá a mesma soma"
+same "$(sum_of Dockerfile app/src app/b.txt)" "$(sum_of Dockerfile app/b.txt app/src)" "a ordem dos caminhos não muda a soma"
+echo "fora 2" >"$repo/other/c.txt" && commit_all fora
+same "$base" "$(sum_of Dockerfile app)" "mudar um arquivo fora dos caminhos não muda a soma"
+echo "um 2" >"$repo/app/src/a.txt" && commit_all dentro
+changed="$(sum_of Dockerfile app)"
+differs "$base" "$changed" "mudar um arquivo dentro de um caminho muda a soma"
+echo "FROM scratch # 2" >"$repo/Dockerfile" && commit_all dockerfile
+differs "$changed" "$(sum_of Dockerfile app)" "mudar só o Dockerfile muda a soma"
+committed="$(sum_of Dockerfile app)"
+echo "solto" >"$repo/app/novo.txt"
+same "$committed" "$(sum_of Dockerfile app)" "arquivo não rastreado não entra"
+rm "$repo/app/novo.txt"
+
+echo "mexido" >"$repo/app/b.txt"
+expect 2 "recusa arquivo rastreado com mudança não commitada" in_repo "$input_sum" Dockerfile app
+said "input-sum:"
+said "não commitada"
+git -C "$repo" checkout -q -- app/b.txt
+
+expect 2 "recusa menos de dois argumentos" in_repo "$input_sum" Dockerfile
+said "input-sum:"
+said "uso:"
+expect 2 "recusa sem argumentos" in_repo "$input_sum"
+expect 2 "recusa caminho com .." in_repo "$input_sum" Dockerfile ../app
+said "input-sum:"
+expect 2 "recusa .. no meio do caminho" in_repo "$input_sum" Dockerfile app/../other
+expect 2 "recusa caminho absoluto" in_repo "$input_sum" Dockerfile /etc
+expect 2 "recusa argumento que começa com hífen" in_repo "$input_sum" Dockerfile -app
+expect 2 "recusa caminho sem arquivo rastreado" in_repo "$input_sum" Dockerfile naoexiste
+said "input-sum:"
+said "naoexiste"
+echo "solto" >"$repo/untracked.txt"
+expect 2 "recusa caminho só com arquivo não rastreado" in_repo "$input_sum" Dockerfile untracked.txt
+said "untracked.txt"
+expect 2 "recusa Dockerfile que não existe" in_repo "$input_sum" Nada app
+said "Nada"
+# Magia de pathspec não vale: o argumento é um caminho literal.
+expect 2 "recusa pathspec com exclude por extenso" in_repo "$input_sum" Dockerfile app ':(exclude)app/b.txt'
+said "input-sum:"
+expect 2 "recusa pathspec com exclude abreviado" in_repo "$input_sum" Dockerfile ':!app/b.txt'
+expect 2 "trata o asterisco como literal" in_repo "$input_sum" Dockerfile 'ap*'
+said "ap*"
+
+# O Dockerfile conta como Dockerfile: trocar os papéis de dois arquivos muda a soma.
+same "$(sum_of Dockerfile app/b.txt other)" "$(sum_of Dockerfile other app/b.txt)" "a ordem dos caminhos, depois do Dockerfile, não muda a soma"
+differs "$(sum_of app/b.txt other/c.txt)" "$(sum_of other/c.txt app/b.txt)" "trocar o Dockerfile pelo caminho muda a soma"
+
+# Mudança no índice, ainda sem commit, também é recusada.
+echo "indexado" >"$repo/app/b.txt"
+git -C "$repo" add app/b.txt
+expect 2 "recusa mudança no índice sem commit" in_repo "$input_sum" Dockerfile app
+said "não commitada"
+git -C "$repo" reset -q --hard
+
+same "$(sum_of Dockerfile app)" "$(sum_of Dockerfile app/)" "a barra final dá a mesma soma"
+
+# A soma não depende da configuração de aspas do git da máquina.
+echo "acento" >"$repo/app/açaí.txt"
+commit_all acento
+git -C "$repo" config core.quotePath true
+quoted="$(sum_of Dockerfile app)"
+git -C "$repo" config core.quotePath false
+same "$quoted" "$(sum_of Dockerfile app)" "o core.quotePath não muda a soma"
+git -C "$repo" config --unset core.quotePath
+
+# Só roda na raiz do repositório.
+expect 2 "recusa rodar de um subdiretório" in_dir "$repo/app" "$input_sum" Dockerfile .
+said "raiz"
+
+mkdir "$tmp/semgit"
+expect 2 "recusa fora de um repositório git" in_dir "$tmp/semgit" "$input_sum" Dockerfile app
+said "input-sum:"
+
+# Barras depois do ./ também caem; o que sobra continua sob as mesmas recusas.
+same "$(sum_of Dockerfile app)" "$(sum_of .//Dockerfile .//app)" ".// na frente não muda a soma"
+same "$(sum_of Dockerfile app)" "$(sum_of ././/Dockerfile ././/app)" "./.// na frente não muda a soma"
+expect 2 "./-x continua recusado" in_repo "$input_sum" Dockerfile ./-x
+expect 2 "./../x continua recusado" in_repo "$input_sum" Dockerfile ./../x
+
+# --extra: texto que entra na soma, sempre como texto.
+plain="$(sum_of Dockerfile app)"
+ea="$(sum_of --extra a=1 Dockerfile app)"
+differs "$plain" "$ea" "um --extra muda a soma"
+same "$ea" "$(sum_of --extra a=1 Dockerfile app)" "o mesmo --extra dá a mesma soma"
+differs "$ea" "$(sum_of --extra a=2 Dockerfile app)" "outro --extra muda a soma"
+differs "$(sum_of --extra a=1 --extra b=2 Dockerfile app)" "$(sum_of --extra b=2 --extra a=1 Dockerfile app)" "a ordem dos --extra conta"
+differs "$ea" "$(sum_of --extra a=1 --extra a=1 Dockerfile app)" "um --extra repetido muda a soma"
+multi="$(sum_of --extra $'x=1\ny=2 z' Dockerfile app)"
+if [[ "$multi" =~ ^[0-9a-f]{64}$ ]]; then echo "ok: --extra com quebra de linha, espaço e igual"; else
+  echo "FALHOU: --extra com quebra de linha, espaço e igual (veio '$multi')"
+  failures=$((failures + 1))
+fi
+looks="$(sum_of --extra ':(exclude)app/b.txt' Dockerfile app)"
+if [[ "$looks" =~ ^[0-9a-f]{64}$ ]]; then echo "ok: --extra que parece pathspec é só texto"; else
+  echo "FALHOU: --extra que parece pathspec é só texto (veio '$looks')"
+  failures=$((failures + 1))
+fi
+differs "$plain" "$looks" "o --extra de aparência de pathspec entra na soma"
+if [[ "$(sum_of --extra '../x' Dockerfile app)" =~ ^[0-9a-f]{64}$ ]]; then echo "ok: --extra com .. é só texto"; else
+  echo "FALHOU: --extra com .. é só texto"
+  failures=$((failures + 1))
+fi
+expect 2 "recusa --extra sem valor" in_repo "$input_sum" Dockerfile app --extra
+expect 2 "recusa --extra sem valor e sem caminhos" in_repo "$input_sum" --extra
+said "input-sum:"
+expect 2 "--extra depois dos posicionais vale como caminho e é recusado" in_repo "$input_sum" Dockerfile app --extra a=1
+# Um ./ na frente não muda a soma.
+same "$plain" "$(sum_of ./Dockerfile ./app)" "./ na frente dos argumentos não muda a soma"
+same "$plain" "$(sum_of ././Dockerfile ././app)" "./ repetido na frente não muda a soma" 
+
+echo "== reuse-image"
+reuse_image="$root/scripts/reuse-image.sh"
+mkdir -p "$tmp/dockerbin"
+# docker e gh de mentira, que anotam cada chamada, na ordem, em $FIXTURES/calls.
+# docker: o pull anota a referência em $FIXTURES/pulled, imprime PULL_OUTPUT (ou
+# "pulled <ref>") e falha com PULL_ERROR. O inspect devolve, pela fórmula pedida, o ID
+# (IMAGE_ID), a etiqueta da soma (LABEL, ou a soma da marca puxada; falha com
+# LABEL_FAIL) ou os digests do repositório (REPO_DIGESTS, ou um digest de um nome
+# vizinho e um da imagem).
+image_id="sha256:$(printf 'e%.0s' $(seq 64))"
+cat >"$tmp/dockerbin/docker" <<'MOCK'
+#!/usr/bin/env bash
+printf 'docker %s\n' "$*" >>"$FIXTURES/calls"
+pulled="$(cat "$FIXTURES/pulled" 2>/dev/null)"
+case "$1" in
+  pull)
+    printf '%s' "$2" >"$FIXTURES/pulled"
+    if [ -n "${PULL_ERROR:-}" ]; then printf '%s\n' "$PULL_ERROR" >&2; exit 1; fi
+    printf '%s\n' "${PULL_OUTPUT:-pulled $2}"
+    ;;
+  inspect)
+    case "$*" in
+      *'{{.Id}}'*) printf '%s\n' "${IMAGE_ID-sha256:$(printf 'e%.0s' $(seq 64))}" ;;
+      *Labels*)
+        if [ -n "${LABEL_FAIL:-}" ]; then echo "inspect falhou" >&2; exit 1; fi
+        printf '%s\n' "${LABEL-${pulled##*:in-}}"
+        ;;
+      *RepoDigests*)
+        if [ -n "${REPO_DIGESTS+x}" ]; then
+          [ -n "$REPO_DIGESTS" ] && printf '%s\n' "$REPO_DIGESTS"
+        else
+          printf '%s\n' "${pulled%%:in-*}-other@sha256:$(printf 'c%.0s' $(seq 64))" "${pulled%%:in-*}@sha256:$(printf 'b%.0s' $(seq 64))"
+        fi
+        ;;
+    esac
+    ;;
+  tag)
+    if [ -n "${TAG_FAIL:-}" ]; then echo "tag falhou" >&2; exit 1; fi
+    ;;
+  push)
+    if [ -n "${PUSH_FAIL:-}" ]; then echo "push falhou" >&2; exit 1; fi
+    printf '%s\n' "${PUSH_OUTPUT-${2##*:}: digest: sha256:$(printf 'f%.0s' $(seq 64)) size: 528}"
+    ;;
+esac
+MOCK
+# gh: também guarda os argumentos, um por linha, em $FIXTURES/gh-args; imprime
+# GH_OUTPUT, falha com GH_FAIL, demora GH_SLEEP segundos e, com GH_MISSING, sai 127
+# como um comando que não existe.
+cat >"$tmp/dockerbin/gh" <<'MOCK'
+#!/usr/bin/env bash
+[ -n "${GH_MISSING:-}" ] && { echo "gh: command not found" >&2; exit 127; }
+printf 'gh %s\n' "$*" >>"$FIXTURES/calls"
+printf '%s\n' "$@" >"$FIXTURES/gh-args"
+[ -n "${GH_SLEEP:-}" ] && /bin/sleep "$GH_SLEEP"
+[ -n "${GH_OUTPUT:-}" ] && printf '%s\n' "$GH_OUTPUT"
+[ -n "${GH_FAIL:-}" ] && exit 1
+exit 0
+MOCK
+chmod +x "$tmp/dockerbin/docker" "$tmp/dockerbin/gh"
+img=ghcr.io/example-org/app
+hex="$(printf 'a%.0s' $(seq 64))"
+pulled_digest="sha256:$(printf 'b%.0s' $(seq 64))"
+# O repositório que chama, o repositório deste workflow e o ref da execução.
+ctx=(example-org/example example-org/workflows refs/heads/stg)
+id_format='{{.Id}}'
+label_format='{{index .Config.Labels "tech.coding4u.input-sum"}}'
+digests_format='{{range .RepoDigests}}{{println .}}{{end}}'
+signer=example-org/workflows/.github/workflows/build-image.yml
+# Roda o script com o docker e o gh de mentira na frente; stdout e stderr ficam em
+# arquivos.
+reuse() {
+  rm -f "$tmp/reuse.out" "$tmp/reuse.err"
+  PATH="$tmp/dockerbin:$PATH" FIXTURES="$tmp/fixtures" "$reuse_image" "$@" >"$tmp/reuse.out" 2>"$tmp/reuse.err"
+}
+reuse_check() {
+  local want="$1" title="$2" got
+  shift 2
+  reuse "$@"
+  got=$?
+  if [ "$got" -eq "$want" ]; then echo "ok: $title"; else
+    echo "FALHOU: $title (esperado $want, veio $got)"
+    sed 's/^/    /' "$tmp/reuse.err"
+    failures=$((failures + 1))
+  fi
+}
+stdout_is() {
+  if [ "$(cat "$tmp/reuse.out")" = "$1" ]; then echo "ok: stdout é '$1'"; else
+    echo "FALHOU: stdout devia ser '$1' e é '$(cat "$tmp/reuse.out")'"
+    failures=$((failures + 1))
+  fi
+}
+stderr_has() {
+  if grep -qF -- "$1" "$tmp/reuse.err"; then echo "ok: stderr diz '$1'"; else
+    echo "FALHOU: stderr não diz '$1'"
+    sed 's/^/    /' "$tmp/reuse.err"
+    failures=$((failures + 1))
+  fi
+}
+stderr_lacks() {
+  if grep -qF -- "$1" "$tmp/reuse.err"; then
+    echo "FALHOU: stderr diz '$1'"
+    failures=$((failures + 1))
+  else echo "ok: stderr não diz '$1'"; fi
+}
+# Nenhuma linha da saída de erro vira comando do workflow quando o job a imprime. O
+# runner corta linhas também num \r sozinho e tira do começo qualquer espaço, inclusive
+# o não separável: a conferência corta e tira do mesmo jeito.
+stderr_inert() {
+  if grep -qE '^::|##\[' <<<"$(tr '\r' '\n' <"$tmp/reuse.err" | sed $'s/^[[:space:]\xc2\xa0]*//')"; then
+    echo "FALHOU: $1: a saída de erro traz um comando do workflow"
+    sed 's/^/    /' "$tmp/reuse.err"
+    failures=$((failures + 1))
+  else echo "ok: $1"; fi
+}
+calls_are() {
+  if [ "$(cat "$tmp/fixtures/calls" 2>/dev/null)" = "$1" ]; then echo "ok: $2"; else
+    echo "FALHOU: $2; chamadas: $(cat "$tmp/fixtures/calls" 2>/dev/null)"
+    failures=$((failures + 1))
+  fi
+}
+gh_not_called() {
+  if grep -q '^gh ' "$tmp/fixtures/calls" 2>/dev/null; then
+    echo "FALHOU: $1"
+    failures=$((failures + 1))
+  else echo "ok: $1"; fi
+}
+no_tag() {
+  if grep -q '^docker tag ' "$tmp/fixtures/calls" 2>/dev/null; then
+    echo "FALHOU: $1"
+    failures=$((failures + 1))
+  else echo "ok: $1"; fi
+}
+gh_args_are() {
+  if [ "$(cat "$tmp/fixtures/gh-args" 2>/dev/null)" = "$1" ]; then echo "ok: $2"; else
+    echo "FALHOU: $2; argumentos do gh: $(cat "$tmp/fixtures/gh-args" 2>/dev/null)"
+    failures=$((failures + 1))
+  fi
+}
+gh_args_for() {
+  printf '%s\n' attestation verify "oci://$img@$1" --repo example-org/example \
+    --signer-workflow "$signer" --source-ref "$2" --limit 100
+}
+
+fixtures
+reuse_check 0 "acha, etiqueta igual e procedência aceita: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is "hit $pulled_digest"
+calls_are "docker pull $img:in-$hex
+docker inspect --format $id_format $img:in-$hex
+docker inspect --format $label_format $image_id
+docker inspect --format $digests_format $image_id
+gh $(gh_args_for "$pulled_digest" refs/heads/stg | paste -sd ' ' -)
+docker tag $image_id $img:v1" "acha: pull, ID, etiqueta e digest pelo ID, gh, e só então tag pelo ID"
+gh_args_are "$(gh_args_for "$pulled_digest" refs/heads/stg)" "o gh confere por digest, com o repositório, o workflow que assina, o ref e o limite"
+stderr_has "reuse-image: procedência conferida: $img@$pulled_digest"
+stderr_lacks "reuse-image: recusada"
+
+fixtures
+REPO_DIGESTS="$img@sha256:$(printf '1%.0s' $(seq 64))
+$img@sha256:$(printf '2%.0s' $(seq 64))" reuse_check 0 "dois digests da imagem: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is "hit sha256:$(printf '1%.0s' $(seq 64))"
+gh_args_are "$(gh_args_for "sha256:$(printf '1%.0s' $(seq 64))" refs/heads/stg)" "dois digests: confere o primeiro da imagem"
+
+# Nome de ramo e de etiqueta podem ter @ # = , e letras acentuadas: o ref segue como é.
+for odd_ref in 'refs/heads/feat/#1' 'refs/tags/pkg@1.2.3' 'refs/pull/1/merge' 'refs/heads/ação=1,2' 'refs/heads/a b'; do
+  fixtures
+  reuse_check 0 "ref $odd_ref: sai com zero" "$img" v1 "$hex" example-org/example example-org/workflows "$odd_ref"
+  stdout_is "hit $pulled_digest"
+  gh_args_are "$(gh_args_for "$pulled_digest" "$odd_ref")" "ref $odd_ref chega ao gh como é"
+done
+
+fixtures
+LABEL="$(printf 'd%.0s' $(seq 64))" reuse_check 0 "etiqueta de outra soma: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: recusada: a etiqueta tech.coding4u.input-sum não é a soma buscada"
+gh_not_called "etiqueta diferente: o gh nem é chamado"
+no_tag "etiqueta diferente: tag nunca é chamado"
+
+fixtures
+LABEL="<no value>" reuse_check 0 "imagem sem a etiqueta: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: recusada: a etiqueta tech.coding4u.input-sum não é a soma buscada"
+gh_not_called "sem etiqueta: o gh nem é chamado"
+no_tag "sem etiqueta: tag nunca é chamado"
+
+fixtures
+LABEL_FAIL=1 reuse_check 0 "a leitura da etiqueta falha: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: recusada: a etiqueta tech.coding4u.input-sum não é a soma buscada"
+gh_not_called "leitura da etiqueta falha: o gh nem é chamado"
+
+fixtures
+IMAGE_ID="" reuse_check 0 "a imagem puxada não tem ID legível: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: recusada: a imagem achada não se deixa ler"
+gh_not_called "sem ID: o gh nem é chamado"
+no_tag "sem ID: tag nunca é chamado"
+
+fixtures
+GH_FAIL=1 GH_OUTPUT="Error: verifying with issuer: no matching attestations" reuse_check 0 "procedência recusada: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: recusada: a atestação de procedência não foi aceita"
+stderr_has "| Error: verifying with issuer: no matching attestations"
+no_tag "procedência recusada: tag nunca é chamado"
+
+fixtures
+GH_MISSING=1 reuse_check 0 "sem gh: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: recusada: a atestação de procedência não foi aceita"
+no_tag "sem gh: tag nunca é chamado"
+
+fixtures
+GH_SLEEP=5 REUSE_IMAGE_GH_TIMEOUT=1 reuse_check 0 "gh que não responde no prazo: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: recusada: a atestação de procedência não foi aceita"
+no_tag "gh sem resposta: tag nunca é chamado"
+REUSE_IMAGE_GH_TIMEOUT=0 reuse_check 2 "recusa prazo do gh zero" "$img" v1 "$hex" "${ctx[@]}"
+REUSE_IMAGE_GH_TIMEOUT=x reuse_check 2 "recusa prazo do gh que não é número" "$img" v1 "$hex" "${ctx[@]}"
+
+fixtures
+GH_OUTPUT="Loaded 1 attestation from GitHub API" reuse_check 0 "a saída do gh não chega à saída padrão" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is "hit $pulled_digest"
+
+fixtures
+REPO_DIGESTS="" reuse_check 0 "imagem sem digest: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: recusada: a imagem achada não tem digest no registro"
+gh_not_called "sem digest: o gh nem é chamado"
+no_tag "sem digest: tag nunca é chamado"
+
+fixtures
+REPO_DIGESTS="$img-other@$pulled_digest" reuse_check 0 "digest só de outro nome: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+gh_not_called "digest de outro nome: o gh nem é chamado"
+
+fixtures
+REPO_DIGESTS="$img@sha256:abc" reuse_check 0 "digest fora do formato: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+gh_not_called "digest fora do formato: o gh nem é chamado"
+
+fixtures
+PULL_ERROR="Error response from daemon: manifest unknown" reuse_check 0 "não acha (manifest unknown): sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_lacks "reuse-image:"
+stderr_has "manifest unknown"
+calls_are "docker pull $img:in-$hex" "não acha: tag e gh nunca são chamados"
+
+fixtures
+PULL_ERROR="Error: Image NOT FOUND" reuse_check 0 "não acha (not found, em maiúsculas)" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_lacks "reuse-image:"
+
+fixtures
+PULL_ERROR="unauthorized: denied" reuse_check 0 "falha por outro motivo: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_has "reuse-image: a busca falhou por outro motivo"
+stderr_has "unauthorized: denied"
+calls_are "docker pull $img:in-$hex" "outro motivo: tag e gh nunca são chamados"
+
+# Uma saída com \r\n não ganha linha vazia: o \r\n é uma quebra só.
+fixtures
+PULL_OUTPUT=$'linha um\r\nlinha dois' reuse_check 0 "saída do pull com \\r\\n" "$img" v1 "$hex" "${ctx[@]}"
+stderr_has "| linha um"
+stderr_has "| linha dois"
+if grep -q '^| *$' "$tmp/reuse.err" || grep -q $'\r' "$tmp/reuse.err"; then
+  echo "FALHOU: o CR LF virou duas quebras ou sobrou um CR"
+  failures=$((failures + 1))
+else echo "ok: o CR LF é uma quebra só"; fi
+
+# O que as ferramentas imprimem chega ao registro do job. Cada linha delas ganha "| "
+# na frente, depois de o \r virar quebra de linha, e o ##[ é desfeito: nenhuma vira
+# comando do workflow, nem se passa por uma linha do próprio script.
+fixtures
+PULL_ERROR=$'unauthorized\n::error::plantado\n  ::add-mask::x\nok ##[warning]velho\ntexto\r::error::depois do cr\n\xc2\xa0::error::nbsp' reuse_check 0 "erro do pull com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_inert "o erro do pull é desarmado"
+stderr_has "| ::error::plantado"
+stderr_has "| ::error::depois do cr"
+fixtures
+PULL_OUTPUT=$'::warning::do pull\nreuse-image: recusada: falsa' reuse_check 0 "saída do pull com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is "hit $pulled_digest"
+stderr_inert "a saída do pull é desarmada"
+if grep -q '^reuse-image: recusada: ' "$tmp/reuse.err"; then
+  echo "FALHOU: a saída do pull se passou por uma linha do script"
+  failures=$((failures + 1))
+else echo "ok: a saída do pull não se passa por uma linha do script"; fi
+fixtures
+GH_FAIL=1 GH_OUTPUT=$'::error::do gh\rreuse-image: recusada: falsa' reuse_check 0 "saída do gh com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is miss
+stderr_inert "a saída do gh é desarmada"
+if [ "$(grep -c '^reuse-image: recusada: ' "$tmp/reuse.err")" = 1 ] && grep -q '^reuse-image: recusada: a atestação' "$tmp/reuse.err"; then
+  echo "ok: só o script escreve a linha de recusa"
+else
+  echo "FALHOU: a saída do gh se passou por uma linha de recusa"
+  failures=$((failures + 1))
+fi
+
+fixtures
+TAG_FAIL=1 reuse_check 1 "tag que falha depois de tudo conferido: sai com erro" "$img" v1 "$hex" "${ctx[@]}"
+stdout_is ""
+
+reuse_check 2 "recusa soma curta" "$img" v1 abc "${ctx[@]}"
+reuse_check 2 "recusa soma em maiúsculas" "$img" v1 "$(printf 'A%.0s' $(seq 64))" "${ctx[@]}"
+reuse_check 2 "recusa imagem com marca" "$img:x" v1 "$hex" "${ctx[@]}"
+reuse_check 2 "recusa imagem com opção" "-x" v1 "$hex" "${ctx[@]}"
+reuse_check 2 "recusa marca com espaço" "$img" "a b" "$hex" "${ctx[@]}"
+reuse_check 2 "recusa três argumentos" "$img" v1 "$hex"
+stderr_has "reuse-image:"
+stderr_has "uso:"
+reuse_check 2 "recusa sete argumentos" "$img" v1 "$hex" "${ctx[@]}" extra
+reuse_check 2 "recusa repositório que chama com caminho" "$img" v1 "$hex" ../example example-org/workflows refs/heads/stg
+reuse_check 2 "recusa repositório que chama sem dono" "$img" v1 "$hex" example example-org/workflows refs/heads/stg
+reuse_check 2 "recusa repositório que chama com opção" "$img" v1 "$hex" -x/y example-org/workflows refs/heads/stg
+reuse_check 2 "recusa repositório do workflow com caminho a mais" "$img" v1 "$hex" example-org/example example-org/workflows/x refs/heads/stg
+reuse_check 2 "recusa repositório do workflow vazio" "$img" v1 "$hex" example-org/example "" refs/heads/stg
+reuse_check 2 "recusa ref sem refs/" "$img" v1 "$hex" example-org/example example-org/workflows stg
+reuse_check 2 "recusa ref com quebra de linha" "$img" v1 "$hex" example-org/example example-org/workflows $'refs/heads/a\nb'
+reuse_check 2 "recusa ref com \\r" "$img" v1 "$hex" example-org/example example-org/workflows $'refs/heads/a\rb'
+reuse_check 2 "recusa ref com tabulação" "$img" v1 "$hex" example-org/example example-org/workflows $'refs/heads/a\tb'
+stderr_has "reuse-image:"
+fixtures
+reuse_check 2 "recusa argumento ruim" "$img" "-x" "$hex" "${ctx[@]}"
+calls_are "" "argumento ruim: o docker e o gh nem são chamados"
+if ls "$tmp"/pull.err "${TMPDIR:-/tmp}"/pull.err >/dev/null 2>&1; then
+  echo "FALHOU: sobrou pull.err"
+  failures=$((failures + 1))
+fi
+
+echo "== push-image"
+push_image="$root/scripts/push-image.sh"
+pushed_digest="sha256:$(printf 'f%.0s' $(seq 64))"
+push_check() {
+  local want="$1" title="$2" got
+  shift 2
+  rm -f "$tmp/reuse.out" "$tmp/reuse.err"
+  PATH="$tmp/dockerbin:$PATH" FIXTURES="$tmp/fixtures" "$push_image" "$@" >"$tmp/reuse.out" 2>"$tmp/reuse.err"
+  got=$?
+  if [ "$got" -eq "$want" ]; then echo "ok: $title"; else
+    echo "FALHOU: $title (esperado $want, veio $got)"
+    sed 's/^/    /' "$tmp/reuse.err"
+    failures=$((failures + 1))
+  fi
+}
+
+fixtures
+push_check 0 "publica e lê o digest da saída do push" "$img" v1
+stdout_is "$pushed_digest"
+calls_are "docker push $img:v1" "só o push, sem inspect"
+stderr_has "| v1: digest: $pushed_digest size: 528"
+
+fixtures
+push_check 0 "com o digest conferido igual: sai com zero" "$img" v1 "$pushed_digest"
+stdout_is "$pushed_digest"
+
+fixtures
+push_check 4 "com o digest conferido diferente: sai com 4" "$img" v1 "$pulled_digest"
+stdout_is ""
+stderr_has "push-image: o digest publicado ($pushed_digest) não é o conferido ($pulled_digest)"
+
+fixtures
+PUSH_OUTPUT="v1: digest: sha256:$(printf '1%.0s' $(seq 64)) size: 1
+v1: digest: $pushed_digest size: 2" push_check 0 "duas linhas de digest: vale a última" "$img" v1
+stdout_is "$pushed_digest"
+
+fixtures
+PUSH_OUTPUT=$'v1: digest: '"$pushed_digest"$' size: 528\r' push_check 0 "linha de digest com \\r no fim" "$img" v1
+stdout_is "$pushed_digest"
+
+fixtures
+PUSH_OUTPUT="pushed, sem digest" push_check 3 "push sem linha de digest: sai com 3" "$img" v1
+stdout_is ""
+stderr_has "push-image: não foi possível ler o digest publicado"
+
+fixtures
+PUSH_OUTPUT="v1: digest: sha256:abc size: 1" push_check 3 "digest fora do formato: sai com 3" "$img" v1
+stdout_is ""
+
+fixtures
+PUSH_FAIL=1 push_check 1 "push que falha: sai com 1" "$img" v1
+stdout_is ""
+stderr_has "| push falhou"
+
+fixtures
+PUSH_OUTPUT=$'::error::do push\r##[warning]x\nreuse-image: recusada: falsa' push_check 3 "saída do push com comando do workflow" "$img" v1
+stderr_inert "a saída do push é desarmada"
+
+push_check 2 "recusa imagem com marca" "$img:x" v1
+push_check 2 "recusa marca com espaço" "$img" "a b"
+push_check 2 "recusa digest conferido fora do formato" "$img" v1 sha256:abc
+push_check 2 "recusa um argumento" "$img"
+push_check 2 "recusa quatro argumentos" "$img" v1 "$pushed_digest" x
+stderr_has "push-image:"
+
 if [ "$failures" -ne 0 ]; then
   echo "testes: $failures falha(s)"
   exit 1
