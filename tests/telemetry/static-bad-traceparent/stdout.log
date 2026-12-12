@@ -1,0 +1,2 @@
+{"time":"2026-12-11T10:00:01Z","level":"info","msg":"request","http.request.method":"GET","url.path":"/","http.response.status_code":200,"duration_ms":1}
+{"time":"2026-12-11T10:00:02Z","level":"info","msg":"request","http.request.method":"GET","url.path":"/","http.response.status_code":200,"duration_ms":1,"trace_id":"5b8efff798038103d269b633813fc60c","span_id":"eee19b7ec3c1b174"}

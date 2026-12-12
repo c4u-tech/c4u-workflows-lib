@@ -66,6 +66,51 @@ MOCK
 chmod +x "$tmp/bin/uname"
 chmod +x "$tmp/bin/curl" "$tmp/bin/sleep"
 
+# Lê a saída do último caso como o runner do GitHub a lê: quebra a linha em \n, em \r\n
+# e em \r sozinho, e tira do começo o espaço, inclusive o do Unicode. Acusa a linha que
+# o runner tomaria por comando do workflow (começa com ::), o \r sozinho e o ##[.
+# Com --wrapped, a saída tem de ser a de untrusted-output.sh: a primeira linha para os
+# comandos com uma marca de 32 hex, a última os retoma com a mesma marca, e entre as
+# duas o ::, que o runner não lê ali, é aceito; a marca não aparece no meio.
+cat >"$tmp/commands.mjs" <<'CHECK'
+import { readFileSync } from "node:fs";
+const wrapped = process.argv[2] === "--wrapped";
+const text = readFileSync(process.argv[wrapped ? 3 : 2], "utf8");
+const problems = [];
+if (/\r(?!\n)/.test(text)) problems.push("um \\r sozinho");
+if (text.includes("##[")) problems.push("um ##[");
+const lines = text.split(/\r\n|\r|\n/);
+if (lines.at(-1) === "") lines.pop();
+let inner = lines;
+if (wrapped) {
+  const stop = /^::stop-commands::([0-9a-f]{32})$/.exec(lines[0] ?? "");
+  if (!stop) problems.push("a primeira linha não para os comandos com uma marca de 32 hex");
+  const token = stop ? stop[1] : "";
+  if (lines.at(-1) !== "::" + token + "::") problems.push("a última linha não retoma os comandos com a mesma marca");
+  inner = lines.slice(1, -1);
+  if (token && inner.some((line) => line.includes(token))) problems.push("a marca aparece no meio");
+} else {
+  for (const line of inner) {
+    if (line.replace(/^[\s\u0085]+/u, "").startsWith("::")) problems.push("linha que o runner lê como comando: " + JSON.stringify(line));
+  }
+}
+if (problems.length > 0) {
+  console.log(problems.join("\n"));
+  process.exit(1);
+}
+CHECK
+
+# no_commands confere que a saída do último caso não traz nada que o runner tome por
+# comando do workflow.
+no_commands() {
+  if ! node "$tmp/commands.mjs" "$@" "$tmp/log" >"$tmp/commands.log" 2>&1; then
+    echo "FALHOU: a saída do último caso forja comando do workflow"
+    sed 's/^/    /' "$tmp/commands.log"
+    sed 's/^/    /' "$tmp/log"
+    failures=$((failures + 1))
+  fi
+}
+
 expect() {
   local want="$1" title="$2" got
   shift 2
@@ -100,6 +145,7 @@ check_image="$root/scripts/check-image.sh"
 install_grype="$root/scripts/install-grype.sh"
 request_deploy="$root/scripts/request-deploy.sh"
 check_telemetry="$root/scripts/check-telemetry.mjs"
+untrusted_output="$root/scripts/untrusted-output.sh"
 
 echo "== check-dockerfile"
 expect 0 "todo FROM com digest" "$check_dockerfile" "$root/tests/dockerfiles/good/Dockerfile"
@@ -126,6 +172,108 @@ expect 1 "usuário vazio" "$check_image" ""
 expect 1 "usuário 0" "$check_image" "0"
 expect 1 "usuário 0:0" "$check_image" "0:0"
 expect 1 "usuário 00" "$check_image" "00"
+
+echo "== docker-config"
+# docker de mentira, numa pasta só dele: anota cada chamada com o DOCKER_CONFIG que viu,
+# responde ao context show com o arquivo $FIXTURES/context, ou default, e acha o plugin
+# <nome> só com o arquivo $FIXTURES/plugin-<nome>.
+docker_config="$root/scripts/docker-config.sh"
+mkdir -p "$tmp/docker-config-bin"
+cat >"$tmp/docker-config-bin/docker" <<'MOCK'
+#!/usr/bin/env bash
+echo "$* DOCKER_CONFIG=${DOCKER_CONFIG:-}" >>"$FIXTURES/docker-calls"
+case "$1 ${2:-}" in
+  "context show")
+    if [ -f "$FIXTURES/context" ]; then cat "$FIXTURES/context"; else echo default; fi
+    ;;
+  "buildx version" | "compose version")
+    [ -f "$FIXTURES/plugin-$1" ] || { echo "docker: '$1' is not a docker command." >&2; exit 1; }
+    ;;
+  *) exit 1 ;;
+esac
+MOCK
+chmod +x "$tmp/docker-config-bin/docker"
+docker_config_run() {
+  local want="$1" title="$2"
+  shift 2
+  rm -rf "$tmp/runner-temp"
+  mkdir -p "$tmp/runner-temp"
+  : >"$tmp/github-env"
+  expect "$want" "$title" env PATH="$tmp/docker-config-bin:$PATH" \
+    RUNNER_TEMP="$tmp/runner-temp" GITHUB_ENV="$tmp/github-env" "$docker_config" "$@"
+}
+# no_config_left confere que o caso que falhou não registrou nem deixou pasta.
+no_config_left() {
+  if [ -s "$tmp/github-env" ] || [ -n "$(ls -A "$tmp/runner-temp")" ]; then
+    echo "FALHOU: o caso que falhou registrou ou deixou a pasta"
+    failures=$((failures + 1))
+  fi
+}
+
+fixtures
+docker_config_run 0 "sem plugin pedido"
+config="$(sed -n 's/^DOCKER_CONFIG=//p' "$tmp/github-env")"
+case "$config" in
+  "$tmp/runner-temp"/docker-config.*) ;;
+  *)
+    echo "FALHOU: o GITHUB_ENV não traz uma pasta no RUNNER_TEMP: $(cat "$tmp/github-env")"
+    failures=$((failures + 1))
+    ;;
+esac
+if [ "$(wc -l <"$tmp/github-env" | tr -d ' ')" -ne 1 ]; then
+  echo "FALHOU: o GITHUB_ENV ganhou mais de uma linha"
+  failures=$((failures + 1))
+fi
+if [ ! -d "$config" ] || [ -z "$(find "$config" -maxdepth 0 -perm 700)" ]; then
+  echo "FALHOU: a pasta não existe ou não tem modo 700"
+  failures=$((failures + 1))
+fi
+first_config="$config"
+docker_config_run 0 "outra execução"
+if [ "$(sed -n 's/^DOCKER_CONFIG=//p' "$tmp/github-env")" = "$first_config" ]; then
+  echo "FALHOU: duas execuções usaram a mesma pasta"
+  failures=$((failures + 1))
+fi
+
+fixtures
+touch "$tmp/fixtures/plugin-buildx" "$tmp/fixtures/plugin-compose"
+docker_config_run 0 "buildx e compose achados" buildx compose
+config="$(sed -n 's/^DOCKER_CONFIG=//p' "$tmp/github-env")"
+for plugin in buildx compose; do
+  if ! grep -qxF "$plugin version DOCKER_CONFIG=$config" "$tmp/fixtures/docker-calls"; then
+    echo "FALHOU: o $plugin não foi conferido com a pasta nova"
+    sed 's/^/    /' "$tmp/fixtures/docker-calls"
+    failures=$((failures + 1))
+  fi
+done
+
+fixtures
+touch "$tmp/fixtures/plugin-compose"
+docker_config_run 1 "buildx que só a configuração do usuário acharia" buildx
+said "instale-o no runner para todos os usuários"
+said "plugin buildx"
+no_config_left
+
+fixtures
+touch "$tmp/fixtures/plugin-buildx"
+docker_config_run 1 "compose que falta" buildx compose
+said "plugin compose"
+no_config_left
+
+fixtures
+echo remote >"$tmp/fixtures/context"
+touch "$tmp/fixtures/plugin-buildx"
+docker_config_run 1 "contexto atual que não é o default" buildx
+said "usa o contexto remote"
+no_config_left
+
+fixtures
+docker_config_run 2 "plugin desconhecido" buildx other
+said "uso:"
+no_config_left
+expect 2 "sem RUNNER_TEMP" env -u RUNNER_TEMP PATH="$tmp/docker-config-bin:$PATH" \
+  GITHUB_ENV="$tmp/github-env" "$docker_config"
+said "RUNNER_TEMP"
 
 echo "== check-telemetry"
 telemetry="$root/tests/telemetry"
@@ -164,6 +312,157 @@ expect 2 "falta o arquivo de traces" node "$check_telemetry" "$telemetry/no-trac
 said 'traces.jsonl'
 expect 2 "falta o nome do serviço" node "$check_telemetry" "$telemetry/good"
 said 'uso:'
+
+# Perfil static: um contêiner que só serve arquivos, sem SDK, e por isso só com o registro.
+expect 0 "perfil static que segue" node "$check_telemetry" --profile=static "$telemetry/static-good" acme-web
+expect 1 "static: linha em texto" node "$check_telemetry" --profile=static "$telemetry/static-text-line" acme-web
+said 'não é um objeto JSON'
+expect 1 "static: saúde no registro" node "$check_telemetry" --profile=static "$telemetry/static-health-logged" acme-web
+said 'pedido de saúde (/healthz) não gera linha'
+expect 1 "static: falta campo do pedido" node "$check_telemetry" --profile=static "$telemetry/static-missing-field" acme-web
+said 'falta o campo http.response.status_code'
+expect 1 "static: campo recusado" node "$check_telemetry" --profile=static "$telemetry/static-refused-field" acme-web
+said 'o campo client.address não pode sair do serviço'
+expect 1 "static: traceparent ignorado" node "$check_telemetry" --profile=static "$telemetry/static-no-traceparent-line" acme-web
+said 'nenhuma linha traz o trace_id e o span_id do traceparent enviado'
+expect 1 "static: trace_id fora da forma" node "$check_telemetry" --profile=static "$telemetry/static-bad-trace-id" acme-web
+said 'trace_id fora da forma'
+expect 1 "static: id sem cabeçalho" node "$check_telemetry" --profile=static "$telemetry/static-id-without-header" acme-web
+said 'nenhuma linha de pedido sem trace_id'
+expect 1 "static: trace_id em maiúsculas" node "$check_telemetry" --profile=static "$telemetry/static-uppercase-trace-id" acme-web
+said 'trace_id fora da forma'
+expect 1 "static: span_id fora da forma" node "$check_telemetry" --profile=static "$telemetry/static-bad-span-id" acme-web
+said 'span_id fora da forma'
+expect 1 "static: duration_ms em texto" node "$check_telemetry" --profile=static "$telemetry/static-duration-text" acme-web
+said 'duration_ms não é um número'
+expect 2 "static: traceparent fora da forma" node "$check_telemetry" --profile=static "$telemetry/static-bad-traceparent" acme-web
+said 'traceparent: fora da forma'
+expect 2 "static: falta o arquivo traceparent" node "$check_telemetry" --profile=static "$telemetry/static-no-traceparent-file" acme-web
+said 'falta o arquivo traceparent'
+expect 0 "static: linha que não é pedido" node "$check_telemetry" --profile=static "$telemetry/static-non-request-line" acme-web
+expect 1 "static: o par só numa linha que não é pedido" node "$check_telemetry" --profile=static "$telemetry/static-echo-outside-request" acme-web
+said 'nenhuma linha traz o trace_id e o span_id do traceparent enviado'
+expect 0 "static: atributos de recurso são aceitos e ignorados" node "$check_telemetry" --profile=static "$telemetry/static-good" acme-web service.namespace=acme deployment.environment.name=test
+expect 1 "static: nenhuma linha de pedido" node "$check_telemetry" --profile=static "$telemetry/static-no-request-line" acme-web
+said 'registro: nenhuma linha com msg igual a request'
+if [ "$(grep -c 'nenhuma linha' "$tmp/log")" -ne 1 ]; then
+  echo "FALHOU: sem linha de pedido, o achado é um só"
+  sed 's/^/    /' "$tmp/log"
+  failures=$((failures + 1))
+fi
+expect 1 "static: consulta no url.path" node "$check_telemetry" --profile=static "$telemetry/static-query-in-path" acme-web
+said 'url.path traz a consulta da URL'
+expect 1 "static: saúde com consulta" node "$check_telemetry" --profile=static "$telemetry/static-health-query" acme-web
+said 'pedido de saúde (/healthz) não gera linha'
+expect 1 "static: status em texto" node "$check_telemetry" --profile=static "$telemetry/static-status-text" acme-web
+said 'http.response.status_code não é um número'
+expect 1 "static: span_id sem trace_id" node "$check_telemetry" --profile=static "$telemetry/static-span-without-trace" acme-web
+said 'trace_id e span_id vêm juntos'
+expect 1 "static: trace_id sem span_id" node "$check_telemetry" --profile=static "$telemetry/static-trace-without-span" acme-web
+said 'trace_id e span_id vêm juntos'
+expect 1 "static: trace_id só de zeros" node "$check_telemetry" --profile=static "$telemetry/static-zero-trace-id" acme-web
+said 'trace_id fora da forma'
+expect 1 "static: span_id só de zeros" node "$check_telemetry" --profile=static "$telemetry/static-zero-span-id" acme-web
+said 'span_id fora da forma'
+expect 1 "static: chave recusada com quebra de linha" node "$check_telemetry" --profile=static "$telemetry/static-forged-key" acme-web
+said 'o campo "db.query.parameter.x\n::error::forged" não pode sair do serviço'
+if grep -q '^::' "$tmp/log"; then
+  echo "FALHOU: uma chave da telemetria forjou uma linha de comando do workflow"
+  sed 's/^/    /' "$tmp/log"
+  failures=$((failures + 1))
+fi
+no_commands
+# Um valor lido da telemetria do produto vai para o achado escapado, numa linha só: com
+# \n, \r e espaço do Unicode antes do ::, não forja comando, e o achado ainda se lê.
+expect 1 "valores da telemetria com quebra de linha" node "$check_telemetry" "$telemetry/forged-values" acme-api deployment.environment.name=test
+said 'traces: deployment.environment.name é "test\n::error::forged\r::add-mask::x\n'
+said 'esperado "test"'
+said 'fora de production, staging, test, development'
+said 'span "GET /\n::error::span": o atributo http.request.header.cookie não pode sair do serviço'
+said 'métrica "x\r::error::metric": o atributo http.request.header.authorization não pode sair do serviço'
+no_commands
+expect 1 "static: valor de campo com quebra de linha" node "$check_telemetry" --profile=static "$telemetry/static-forged-value" acme-web
+said 'stdout.log, linha 4: url.path traz a consulta da URL'
+no_commands
+expect 2 "perfil desconhecido" node "$check_telemetry" --profile=other "$telemetry/good" acme-api
+expect 0 "sem perfil, o de serviço" node "$check_telemetry" "$telemetry/good" acme-api
+
+echo "== untrusted-output"
+# A saída do produto passa pelo log do job entre ::stop-commands:: e a retomada, com o
+# \r e o ##[ à vista, e a última linha sem quebra não engole a retomada.
+expect 0 "saída do produto entre a parada e a retomada" "$untrusted_output" \
+  printf 'a\n::error::x\r::add-mask::y\r\n\302\240::warning::z ##[group]g\n###[endgroup]\nsem quebra'
+no_commands --wrapped
+said 'a'
+said '::error::x\r::add-mask::y'
+said '::warning::z #\u0023[group]g'
+said '##\u0023[endgroup]'
+said 'sem quebra'
+first="$(head -n 1 "$tmp/log")"
+expect 0 "outra execução, outra marca" "$untrusted_output" printf 'b\n'
+no_commands --wrapped
+if [ "$(head -n 1 "$tmp/log")" = "$first" ]; then
+  echo "FALHOU: duas execuções usaram a mesma marca"
+  failures=$((failures + 1))
+fi
+# O comando que falha sai com o próprio código, e a retomada vem mesmo assim: os
+# ::error:: do workflow, depois, voltam a valer. A saída de erro passa pelo mesmo lugar.
+expect 7 "o comando falha" "$untrusted_output" sh -c 'echo saída; echo ::error::erro >&2; exit 7'
+no_commands --wrapped
+said '::error::erro'
+expect 127 "o comando não existe" "$untrusted_output" command-that-does-not-exist
+no_commands --wrapped
+expect 0 "comando sem saída" "$untrusted_output" true
+no_commands --wrapped
+if [ "$(wc -l <"$tmp/log" | tr -d ' ')" -ne 2 ]; then
+  echo "FALHOU: sem saída, o log tem só a parada e a retomada"
+  sed 's/^/    /' "$tmp/log"
+  failures=$((failures + 1))
+fi
+expect 2 "sem comando" "$untrusted_output"
+said 'uso:'
+# A marca não chega ao comando: nem no ambiente, nem nos argumentos dele e do processo
+# que o roda. A conferência --wrapped acusa a marca no meio da saída.
+cat >"$tmp/show-process" <<'SHOW'
+#!/usr/bin/env bash
+env
+printf 'argumento: %s\n' "$0" "$@"
+ps -ww -o args= -p "$$" -p "$PPID" 2>/dev/null || true
+SHOW
+chmod +x "$tmp/show-process"
+expect 0 "a marca não chega ao comando" "$untrusted_output" "$tmp/show-process" um dois
+no_commands --wrapped
+said 'argumento: um'
+# Cada linha sai quando chega, e não no fim do comando: o comando escreve a primeira
+# linha e espera o arquivo release, que só é criado depois de a linha aparecer na saída.
+cat >"$tmp/two-lines" <<'TWO'
+#!/usr/bin/env bash
+echo primeira
+while [ ! -e "$1" ]; do /bin/sleep 0.1; done
+echo segunda
+TWO
+chmod +x "$tmp/two-lines"
+rm -f "$tmp/release"
+"$untrusted_output" "$tmp/two-lines" "$tmp/release" >"$tmp/log" 2>&1 &
+streamer=$!
+streamed=false
+for _ in $(seq 1 50); do
+  if grep -q '^primeira$' "$tmp/log"; then
+    streamed=true
+    break
+  fi
+  /bin/sleep 0.1
+done
+touch "$tmp/release"
+wait "$streamer"
+if [ "$streamed" = "true" ] && grep -q '^segunda$' "$tmp/log"; then
+  echo "ok: a saída sai linha a linha"
+else
+  echo "FALHOU: a primeira linha só apareceu no fim do comando"
+  sed 's/^/    /' "$tmp/log"
+  failures=$((failures + 1))
+fi
+no_commands --wrapped
 
 echo "== install-grype"
 # A soma fixada é a do pacote amd64: noutra arquitetura, recusa antes de baixar.
