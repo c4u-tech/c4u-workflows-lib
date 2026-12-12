@@ -158,6 +158,18 @@ jobs:
           mv .check-observability/scripts "$RUNNER_TEMP/check-observability/scripts"
           rm -rf .check-observability
 
+      # Antes de qualquer comando do Docker: o login, o pull e o compose usam uma pasta
+      # de configuração só deste job, e não a ~/.docker do usuário do runner, que outro
+      # job ao mesmo tempo leria e de que sairia. Com compose_file, o plugin compose tem
+      # de ser achado sem a ~/.docker. A pasta é apagada no último passo.
+      - name: dar ao job a própria configuração do Docker
+        run: |
+          if [ -n "$COMPOSE_FILE_PATH" ]; then
+            "$RUNNER_TEMP/check-observability/scripts/docker-config.sh" compose
+          else
+            "$RUNNER_TEMP/check-observability/scripts/docker-config.sh"
+          fi
+
       # Só o arquivo de composição das dependências é lido da cópia do produto.
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -165,25 +177,21 @@ jobs:
         with:
           persist-credentials: false
 
-      # A credencial fica num diretório só deste job, apagado em seguida: o runner
-      # pode ser persistente e compartilhado, e sair do registro na configuração de
-      # todos derrubaria o login de outro job no meio de um download.
+      # A credencial fica na configuração só deste job, e sai dela ao fim do passo: o
+      # runner pode ser persistente e compartilhado, e sair do registro na configuração
+      # de todos derrubaria o login de outro job no meio de um download.
       - name: baixar a imagem
         env:
           TOKEN: ${{ github.token }}
           REGISTRY: ${{ steps.inputs.outputs.registry }}
         run: |
           untrusted="$RUNNER_TEMP/check-observability/scripts/untrusted-output.sh"
-          config="$RUNNER_TEMP/check-observability/docker"
-          trap 'rm -rf "$config"' EXIT
           # O erro do registro e do Docker sobre a imagem pode trazer texto do produto.
           if [ "$LOGIN" = "true" ]; then
-            mkdir -p "$config"
-            printf '%s' "$TOKEN" | docker --config "$config" login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
-            "$untrusted" docker --config "$config" pull --quiet "$IMAGE"
-          else
-            "$untrusted" docker pull --quiet "$IMAGE"
+            trap 'docker logout "$REGISTRY" >/dev/null' EXIT
+            printf '%s' "$TOKEN" | docker login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
           fi
+          "$untrusted" docker pull --quiet "$IMAGE"
 
       # A rede é do serviço e das dependências nos dois perfis; o coletor só a usa.
       - name: criar a rede
@@ -393,3 +401,11 @@ jobs:
           docker network rm "$NAME" >/dev/null 2>&1 || true
           docker volume rm "$NAME" >/dev/null 2>&1 || true
           rm -rf "$RUNNER_TEMP/check-observability"
+
+      # Depois do último comando do Docker. Só a pasta criada por este job.
+      - name: apagar a configuração do Docker do job
+        if: always()
+        run: |
+          case "${DOCKER_CONFIG:-}" in
+            "$RUNNER_TEMP"/docker-config.*) rm -rf "$DOCKER_CONFIG" ;;
+          esac

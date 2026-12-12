@@ -166,6 +166,16 @@ jobs:
 O runner precisa de `docker`, `git`, `curl` e `node`, e de `docker compose` quando há
 `compose_file`. Nenhum diretório do runner é montado em contêiner.
 
+O job guarda a credencial do registro numa pasta de configuração do Docker só dele
+(`DOCKER_CONFIG`, dentro do `RUNNER_TEMP`), apagada no fim, e não na `~/.docker` do
+usuário do runner: dois jobs ao mesmo tempo no mesmo runner não leem o token um do outro,
+e o `docker logout` de um não derruba o login do outro. Por isso, num runner próprio, o
+plugin `compose` do Docker tem de estar instalado para todos os usuários (como em
+`/usr/libexec/docker/cli-plugins`), e não em `~/.docker/cli-plugins`, e o contexto atual
+do Docker tem de ser o `default`; senão o job para logo no começo, com o motivo. Isso não
+isola o daemon: as imagens, os contêineres, as redes e os volumes continuam
+compartilhados entre os jobs da mesma máquina.
+
 ### O texto do produto no log
 
 A imagem conferida pode ser de um estranho, num PR vindo de fork, e o que ela escreve

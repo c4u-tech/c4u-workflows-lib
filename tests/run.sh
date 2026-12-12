@@ -173,6 +173,108 @@ expect 1 "usuário 0" "$check_image" "0"
 expect 1 "usuário 0:0" "$check_image" "0:0"
 expect 1 "usuário 00" "$check_image" "00"
 
+echo "== docker-config"
+# docker de mentira, numa pasta só dele: anota cada chamada com o DOCKER_CONFIG que viu,
+# responde ao context show com o arquivo $FIXTURES/context, ou default, e acha o plugin
+# <nome> só com o arquivo $FIXTURES/plugin-<nome>.
+docker_config="$root/scripts/docker-config.sh"
+mkdir -p "$tmp/docker-config-bin"
+cat >"$tmp/docker-config-bin/docker" <<'MOCK'
+#!/usr/bin/env bash
+echo "$* DOCKER_CONFIG=${DOCKER_CONFIG:-}" >>"$FIXTURES/docker-calls"
+case "$1 ${2:-}" in
+  "context show")
+    if [ -f "$FIXTURES/context" ]; then cat "$FIXTURES/context"; else echo default; fi
+    ;;
+  "buildx version" | "compose version")
+    [ -f "$FIXTURES/plugin-$1" ] || { echo "docker: '$1' is not a docker command." >&2; exit 1; }
+    ;;
+  *) exit 1 ;;
+esac
+MOCK
+chmod +x "$tmp/docker-config-bin/docker"
+docker_config_run() {
+  local want="$1" title="$2"
+  shift 2
+  rm -rf "$tmp/runner-temp"
+  mkdir -p "$tmp/runner-temp"
+  : >"$tmp/github-env"
+  expect "$want" "$title" env PATH="$tmp/docker-config-bin:$PATH" \
+    RUNNER_TEMP="$tmp/runner-temp" GITHUB_ENV="$tmp/github-env" "$docker_config" "$@"
+}
+# no_config_left confere que o caso que falhou não registrou nem deixou pasta.
+no_config_left() {
+  if [ -s "$tmp/github-env" ] || [ -n "$(ls -A "$tmp/runner-temp")" ]; then
+    echo "FALHOU: o caso que falhou registrou ou deixou a pasta"
+    failures=$((failures + 1))
+  fi
+}
+
+fixtures
+docker_config_run 0 "sem plugin pedido"
+config="$(sed -n 's/^DOCKER_CONFIG=//p' "$tmp/github-env")"
+case "$config" in
+  "$tmp/runner-temp"/docker-config.*) ;;
+  *)
+    echo "FALHOU: o GITHUB_ENV não traz uma pasta no RUNNER_TEMP: $(cat "$tmp/github-env")"
+    failures=$((failures + 1))
+    ;;
+esac
+if [ "$(wc -l <"$tmp/github-env" | tr -d ' ')" -ne 1 ]; then
+  echo "FALHOU: o GITHUB_ENV ganhou mais de uma linha"
+  failures=$((failures + 1))
+fi
+if [ ! -d "$config" ] || [ -z "$(find "$config" -maxdepth 0 -perm 700)" ]; then
+  echo "FALHOU: a pasta não existe ou não tem modo 700"
+  failures=$((failures + 1))
+fi
+first_config="$config"
+docker_config_run 0 "outra execução"
+if [ "$(sed -n 's/^DOCKER_CONFIG=//p' "$tmp/github-env")" = "$first_config" ]; then
+  echo "FALHOU: duas execuções usaram a mesma pasta"
+  failures=$((failures + 1))
+fi
+
+fixtures
+touch "$tmp/fixtures/plugin-buildx" "$tmp/fixtures/plugin-compose"
+docker_config_run 0 "buildx e compose achados" buildx compose
+config="$(sed -n 's/^DOCKER_CONFIG=//p' "$tmp/github-env")"
+for plugin in buildx compose; do
+  if ! grep -qxF "$plugin version DOCKER_CONFIG=$config" "$tmp/fixtures/docker-calls"; then
+    echo "FALHOU: o $plugin não foi conferido com a pasta nova"
+    sed 's/^/    /' "$tmp/fixtures/docker-calls"
+    failures=$((failures + 1))
+  fi
+done
+
+fixtures
+touch "$tmp/fixtures/plugin-compose"
+docker_config_run 1 "buildx que só a configuração do usuário acharia" buildx
+said "instale-o no runner para todos os usuários"
+said "plugin buildx"
+no_config_left
+
+fixtures
+touch "$tmp/fixtures/plugin-buildx"
+docker_config_run 1 "compose que falta" buildx compose
+said "plugin compose"
+no_config_left
+
+fixtures
+echo remote >"$tmp/fixtures/context"
+touch "$tmp/fixtures/plugin-buildx"
+docker_config_run 1 "contexto atual que não é o default" buildx
+said "usa o contexto remote"
+no_config_left
+
+fixtures
+docker_config_run 2 "plugin desconhecido" buildx other
+said "uso:"
+no_config_left
+expect 2 "sem RUNNER_TEMP" env -u RUNNER_TEMP PATH="$tmp/docker-config-bin:$PATH" \
+  GITHUB_ENV="$tmp/github-env" "$docker_config"
+said "RUNNER_TEMP"
+
 echo "== check-telemetry"
 telemetry="$root/tests/telemetry"
 expect 0 "telemetria no padrão, com um span de banco sem parâmetro" node "$check_telemetry" "$telemetry/good" acme-api
