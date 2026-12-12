@@ -34,6 +34,10 @@ on:
         description: Argumentos de construção, um NOME=valor por linha
         type: string
         default: ''
+      reuse_paths:
+        description: Caminhos de que a imagem é feita, um por linha, relativos à raiz. Com push, reaproveita a imagem já publicada de entradas iguais. Vazio, sempre constrói
+        type: string
+        default: ''
       service:
         description: Nome do serviço no repositório de estado
         type: string
@@ -87,6 +91,8 @@ jobs:
       IMAGE: ${{ inputs.image }}
       TAG: ${{ inputs.tag }}
       BUILD_ARGS: ${{ inputs.build_args }}
+      REUSE_PATHS: ${{ inputs.reuse_paths }}
+      PUSH: ${{ inputs.push }}
       SERVICE: ${{ inputs.service }}
       ENVIRONMENT: ${{ inputs.env }}
       STATE_REPOSITORY: ${{ inputs.state_repository }}
@@ -108,9 +114,24 @@ jobs:
             [ -z "$line" ] && continue
             [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || refuse "build_args: cada linha é NOME=valor"
           done <<<"$BUILD_ARGS"
+          requested=false
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            [[ "$line" =~ $path && "$line" != *..* ]] || refuse "reuse_paths: cada linha é um caminho relativo à raiz, sem .."
+            requested=true
+          done <<<"$REUSE_PATHS"
+          reuse=false
+          if [ "$requested" = true ]; then
+            if [ "$PUSH" = true ]; then
+              reuse=true
+            else
+              echo "reuse_paths ignorada: sem push não há registro de onde reaproveitar" >>"$GITHUB_STEP_SUMMARY"
+            fi
+          fi
           {
             echo "dockerfile=$dockerfile"
             echo "registry=${IMAGE%%/*}"
+            echo "reuse=$reuse"
           } >>"$GITHUB_OUTPUT"
 
       # Os scripts moram no repositório deste workflow, e não no de quem chama. O
@@ -165,7 +186,53 @@ jobs:
         run: |
           "$RUNNER_TEMP/build-image/scripts/check-dockerfile.sh" "$DOCKERFILE_PATH"
 
+      # Com reuse_paths e push: a soma das entradas, o registro e a busca da imagem de
+      # entradas iguais, nesta ordem. A soma que falha derruba o job: quem pediu o
+      # reaproveitamento com um caminho errado não o perde em silêncio. Qualquer falha
+      # do pull leva à construção; só a que não é "não encontrada" ganha um aviso.
+      - name: somar as entradas
+        id: sum
+        if: steps.inputs.outputs.reuse == 'true'
+        env:
+          DOCKERFILE_PATH: ${{ steps.inputs.outputs.dockerfile }}
+        run: |
+          paths=()
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            paths+=("$line")
+          done <<<"$REUSE_PATHS"
+          sum="$("$RUNNER_TEMP/build-image/scripts/input-sum.sh" "$DOCKERFILE_PATH" "${paths[@]}")"
+          [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::soma das entradas ilegível"; exit 1; }
+          echo "sum=$sum" >>"$GITHUB_OUTPUT"
+
+      - name: entrar no registro para reaproveitar
+        if: steps.inputs.outputs.reuse == 'true'
+        env:
+          TOKEN: ${{ github.token }}
+          REGISTRY: ${{ steps.inputs.outputs.registry }}
+        run: printf '%s' "$TOKEN" | docker login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: buscar a imagem de entradas iguais
+        id: reuse
+        if: steps.inputs.outputs.reuse == 'true'
+        env:
+          SUM: ${{ steps.sum.outputs.sum }}
+        run: |
+          errors="$RUNNER_TEMP/pull.err"
+          if docker pull "$IMAGE:in-$SUM" 2>"$errors"; then
+            docker tag "$IMAGE:in-$SUM" "$IMAGE:$TAG"
+            echo "hit=true" >>"$GITHUB_OUTPUT"
+          else
+            error="$(cat "$errors")"
+            printf '%s\n' "$error"
+            if [[ "$error" != *"manifest unknown"* && "$error" != *"not found"* ]]; then
+              echo "Aviso: a busca da imagem de entradas iguais falhou por outro motivo que não a ausência dela; a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
+            fi
+            echo "hit=false" >>"$GITHUB_OUTPUT"
+          fi
+
       - name: construir
+        if: steps.reuse.outputs.hit != 'true'
         env:
           DOCKERFILE_PATH: ${{ steps.inputs.outputs.dockerfile }}
         run: |
@@ -193,7 +260,7 @@ jobs:
           "$RUNNER_TEMP/build-image/bin/grype" "docker:$IMAGE:$TAG" --fail-on critical --only-fixed
 
       - name: entrar no registro
-        if: inputs.push
+        if: inputs.push && steps.inputs.outputs.reuse != 'true'
         env:
           TOKEN: ${{ github.token }}
           REGISTRY: ${{ steps.inputs.outputs.registry }}
@@ -202,13 +269,27 @@ jobs:
       - name: publicar
         id: push
         if: inputs.push
+        env:
+          REUSE: ${{ steps.inputs.outputs.reuse }}
+          HIT: ${{ steps.reuse.outputs.hit }}
+          SUM: ${{ steps.sum.outputs.sum }}
         run: |
           docker push "$IMAGE:$TAG"
+          if [ "$REUSE" = true ] && [ "$HIT" != true ]; then
+            docker tag "$IMAGE:$TAG" "$IMAGE:in-$SUM"
+            docker push "$IMAGE:in-$SUM"
+          fi
           digest="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$TAG" | grep -F "$IMAGE@" | head -n 1)"
           digest="${digest##*@}"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::não foi possível ler o digest publicado"; exit 1; }
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
-          echo "Publicada: $IMAGE@$digest" >>"$GITHUB_STEP_SUMMARY"
+          if [ "$REUSE" != true ]; then
+            echo "Publicada: $IMAGE@$digest" >>"$GITHUB_STEP_SUMMARY"
+          elif [ "$HIT" = true ]; then
+            echo "Reaproveitada: $IMAGE@$digest (entradas in-$SUM)" >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "Construída: $IMAGE@$digest (entradas in-$SUM)" >>"$GITHUB_STEP_SUMMARY"
+          fi
 
       # O runner pode ser persistente: a credencial não fica no disco dele.
       - name: sair do registro

@@ -10,10 +10,11 @@ serviço segue o padrão de observabilidade.
 | Passo | O que faz |
 | :--- | :--- |
 | Conferir o Dockerfile | Toda imagem trazida de um registro vem por digest (`@sha256:`): em `FROM`, em `COPY --from`, em `RUN --mount` e na linha `# syntax=` |
+| Reaproveitar | Só com `reuse_paths` e `push`: soma o conteúdo de que a imagem é feita e, se já há uma imagem publicada com essa soma, usa-a no lugar da construção. Ver [Reaproveitar a imagem](#reaproveitar-a-imagem) |
 | Construir | `docker build`, com os argumentos de quem chama. O commit de origem é gravado na etiqueta `org.opencontainers.image.revision` pelo workflow: o Dockerfile não precisa colaborar |
 | Conferir a imagem | O usuário declarado é um número, e não é zero |
-| Varrer | Vulnerabilidades conhecidas, com o grype baixado por soma fixada. Falha em vulnerabilidade crítica que já tem correção |
-| Publicar | `docker push`, e a leitura do digest |
+| Varrer | Também a imagem reaproveitada. Vulnerabilidades conhecidas, com o grype baixado por soma fixada. Falha em vulnerabilidade crítica que já tem correção |
+| Publicar | `docker push`, e a leitura do digest. Com `reuse_paths`, a imagem construída também leva a marca `in-<soma>` |
 | Pedir | Dispara o workflow `deploy.yml` no ramo `main` do repositório de estado, com o token de um aplicativo do GitHub |
 | Esperar | Acompanha a execução disparada e termina com o resultado dela |
 
@@ -72,6 +73,7 @@ por aqui: é promoção por PR no repositório de estado.
 | `image` | obrigatória | Nome da imagem, com o registro e sem marca |
 | `tag` | obrigatória | Marca publicada. A implantação usa o digest |
 | `build_args` | vazio | Argumentos de construção, um `NOME=valor` por linha |
+| `reuse_paths` | vazio | Caminhos de que a imagem é feita, um por linha, relativos à raiz. Vazio, sempre constrói. Ver [Reaproveitar a imagem](#reaproveitar-a-imagem) |
 | `service` | vazio | Nome do serviço no repositório de estado |
 | `env` | `stg` | Ambiente da implantação |
 | `state_repository` | vazio | Repositório de estado, como `<dono>/<nome>` |
@@ -86,6 +88,41 @@ Saída: `digest`.
 
 O registro é o primeiro trecho de `image`, e o login usa o token do próprio job. Na
 prática isso é o `ghcr.io`, com `packages: write` no job que chama.
+
+### Reaproveitar a imagem
+
+Serve a um serviço cuja imagem muda pouco: um commit que não toca nos arquivos de que
+ela é feita não precisa de uma imagem nova. Com `reuse_paths` preenchida e `push`
+ligado, o workflow soma o conteúdo do Dockerfile e dos caminhos listados (os arquivos
+rastreados, do commit que está sendo construído) e procura no registro a marca
+`in-<soma>`.
+
+```yaml
+    with:
+      reuse_paths: |
+        services/api
+        packages/shared
+```
+
+- **Quem chama lista todos os caminhos de que a imagem é feita.** Um caminho esquecido
+  não entra na soma, e uma mudança nele reaproveita uma imagem velha. A lista é
+  responsabilidade de quem chama; o workflow só confere que cada caminho existe no
+  repositório e recusa o que não é caminho relativo.
+- **Duas marcas.** `<tag>` é a que a implantação conhece. `in-<soma>` guarda a imagem
+  das entradas: quando a busca acha, a imagem achada recebe também a `<tag>` e é
+  publicada de novo sob ela; quando não acha, o workflow constrói como sempre e publica
+  as duas.
+- **A imagem reaproveitada é conferida e varrida** como uma nova. Uma imagem publicada
+  há semanas pode ter ganhado vulnerabilidade conhecida desde então.
+- **`build_args` não entram na soma.** Um argumento com o commit mudaria a soma a cada
+  push e anularia o reaproveitamento. A consequência: a imagem reaproveitada leva os
+  argumentos, e a etiqueta `org.opencontainers.image.revision`, da execução que a
+  construiu, e não os do commit atual.
+- **Precisa de `push`.** Sem ele não há registro de onde reaproveitar: a entrada é
+  ignorada, o resumo diz isso e a imagem é construída.
+- Uma soma que não se calcula (caminho sem arquivo rastreado, por exemplo) derruba o
+  job. Uma busca que falha por outro motivo que não a ausência da imagem leva à
+  construção, com um aviso no resumo.
 
 ### O aplicativo que pede a implantação
 
