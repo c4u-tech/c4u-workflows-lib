@@ -114,6 +114,21 @@ const value = (attribute) => {
 };
 const toMap = (attributes) => new Map((attributes ?? []).map((a) => [a.key, String(value(a))]));
 
+// Um valor lido do produto vai para um achado entre aspas, na forma de uma string JSON:
+// a quebra de linha, o \r e os outros caracteres de controle saem escapados, e o achado
+// é sempre uma linha só. O que o JSON deixa passar e o log do job ainda lê também sai
+// escapado: os controles de 0x7f a 0x9f, os separadores de linha do Unicode e o ##[, que
+// o log do job formata. A string mostrada decodifica para o valor exato.
+const quote = (value) =>
+  JSON.stringify(String(value))
+    .replace(/[\u007f-\u009f\u2028\u2029]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)
+    .replace(/##\[/g, "#\\u0023[");
+
+// Um nome que veio da telemetria do produto vai para um achado: o nome comum sai como
+// está; um que traz quebra de linha ou outro caractere estranho sai escapado, para que
+// não forje uma linha de comando do workflow no log do job.
+const show = (key) => (/^[\w.\-]+$/.test(key) ? key : quote(key));
+
 const checkResource = (signal, resource) => {
   const attributes = toMap(resource?.attributes);
   for (const key of required) {
@@ -121,19 +136,14 @@ const checkResource = (signal, resource) => {
   }
   for (const [key, want] of expected) {
     const got = attributes.get(key);
-    if (got !== undefined && got !== "" && got !== want) found(`${signal}: ${key} é "${got}", esperado "${want}"`);
+    if (got !== undefined && got !== "" && got !== want) found(`${signal}: ${key} é ${quote(got)}, esperado ${quote(want)}`);
     if ((got === undefined || got === "") && !required.includes(key)) found(`${signal}: falta ${key} no recurso`);
   }
   const environment = attributes.get("deployment.environment.name");
   if (environment && !environments.includes(environment)) {
-    found(`${signal}: deployment.environment.name é "${environment}", fora de ${environments.join(", ")}`);
+    found(`${signal}: deployment.environment.name é ${quote(environment)}, fora de ${environments.join(", ")}`);
   }
 };
-
-// Um nome que veio da telemetria do produto vai para um achado: o nome comum sai como
-// está; um que traz quebra de linha ou outro caractere estranho sai escapado, para que
-// não forje uma linha de comando do workflow no log do job.
-const show = (key) => (/^[\w.\-]+$/.test(key) ? key : JSON.stringify(key));
 
 const checkNames = (where, attributes, extra) => {
   for (const key of attributes.keys()) {
@@ -153,13 +163,13 @@ const checkCollector = () => {
           if (span.traceId) traceIds.add(String(span.traceId).toLowerCase());
           if (span.kind === 2 || span.kind === "SPAN_KIND_SERVER") serverSpans += 1;
           const attributes = toMap(span.attributes);
-          checkNames(`span "${span.name}"`, attributes);
+          checkNames(`span ${quote(span.name)}`, attributes);
           for (const key of ["http.route", "url.path"]) {
             if (healthRoutes.includes(attributes.get(key))) {
-              found(`span "${span.name}": pedido de saúde (${attributes.get(key)}) não gera span`);
+              found(`span ${quote(span.name)}: pedido de saúde (${attributes.get(key)}) não gera span`);
             }
           }
-          for (const event of span.events ?? []) checkNames(`span "${span.name}"`, toMap(event.attributes));
+          for (const event of span.events ?? []) checkNames(`span ${quote(span.name)}`, toMap(event.attributes));
         }
       }
     }
@@ -178,9 +188,9 @@ const checkCollector = () => {
           if (metric.name === "http.server.request.duration") durationPoints += points.length;
           for (const point of points) {
             const attributes = toMap(point.attributes);
-            checkNames(`métrica ${metric.name}`, attributes);
+            checkNames(`métrica ${show(metric.name)}`, attributes);
             if (healthRoutes.includes(attributes.get("http.route"))) {
-              found(`métrica ${metric.name}: pedido de saúde (${attributes.get("http.route")}) não gera ponto`);
+              found(`métrica ${show(metric.name)}: pedido de saúde (${attributes.get("http.route")}) não gera ponto`);
             }
           }
         }
@@ -291,11 +301,11 @@ if (isStatic) {
 // Saúde.
 for (const probe of ["healthz", "readyz"]) {
   const code = read(probe).trim();
-  if (code !== "200") found(`saúde: ${probe} respondeu ${code || "nada"}, esperado 200`);
+  if (code !== "200") found(`saúde: ${probe} respondeu ${code ? show(code) : "nada"}, esperado 200`);
 }
 
 if (findings.length > 0) {
   for (const finding of findings) console.error(`${name}: ${finding}`);
   process.exit(1);
 }
-console.log(`${name}: a telemetria de ${service} segue o padrão`);
+console.log(`${name}: a telemetria de ${show(service)} segue o padrão`);

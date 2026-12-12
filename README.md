@@ -166,6 +166,26 @@ jobs:
 O runner precisa de `docker`, `git`, `curl` e `node`, e de `docker compose` quando há
 `compose_file`. Nenhum diretório do runner é montado em contêiner.
 
+### O texto do produto no log
+
+A imagem conferida pode ser de um estranho, num PR vindo de fork, e o que ela escreve
+chega ao log do job: nos achados do script, na saída de erro do serviço, no fim do log
+do coletor e no que o Docker diz da imagem e das dependências. Uma linha que começa com
+`::` é lida pelo runner como comando do workflow, e com ela o produto forjaria um erro,
+esconderia texto do log (`::add-mask::`) ou desligaria os comandos. Por isso todo passo
+que mostra esse texto o mostra por `scripts/untrusted-output.sh`: antes vem
+`::stop-commands::` com uma marca aleatória gerada ali, depois a retomada com a mesma
+marca, também quando o comando falha, e o passo sai com o código do comando. No meio, o
+`\r` e o `##[` saem à vista. O script, por sua vez, escapa todo valor lido do produto, e
+um achado é sempre uma linha só. O veredito não depende disso: é o código de saída.
+
+O que não é garantido: o mecanismo de parar os comandos é o documentado pelo GitHub, e
+os testes daqui não rodam num runner de verdade; a primeira execução real tem de mostrar
+que o texto do produto aparece como texto, sem anotação, e que os erros do workflow
+depois dele ainda viram anotação. E uma dependência do `compose_file` que se dê acesso
+ao host (`privileged`, `pid: host`, um diretório do host montado) escapa a tudo isso: ela
+lê o que quiser do runner e escreve direto no log.
+
 O script também roda à mão, sobre um diretório com `traces.jsonl`, `metrics.jsonl`,
 `stdout.log`, `healthz` e `readyz`. Com `--profile=static`, o diretório tem `stdout.log`,
 `healthz`, `readyz` e `traceparent`, e o script não lê `traces.jsonl` nem `metrics.jsonl`:

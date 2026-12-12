@@ -19,6 +19,13 @@ name: check-observability
 # Só uma ação, do GitHub e fixada por commit. O resto são comandos do Docker, curl e
 # node. Nenhuma entrada é interpolada num comando: todas chegam por variável de
 # ambiente e são conferidas antes do uso.
+#
+# A imagem conferida pode ser de um estranho, num PR vindo de fork. Todo passo que
+# mostra no log texto que veio do produto (a saída do Docker sobre a imagem e as
+# dependências, os achados do script, a saída de erro do serviço e o fim do coletor) o
+# mostra por scripts/untrusted-output.sh, que para os comandos do workflow com uma marca
+# aleatória e os retoma depois, também quando o comando falha. Os ::error:: do próprio
+# workflow ficam fora desse trecho.
 on:
   workflow_call:
     inputs:
@@ -166,14 +173,16 @@ jobs:
           TOKEN: ${{ github.token }}
           REGISTRY: ${{ steps.inputs.outputs.registry }}
         run: |
+          untrusted="$RUNNER_TEMP/check-observability/scripts/untrusted-output.sh"
           config="$RUNNER_TEMP/check-observability/docker"
           trap 'rm -rf "$config"' EXIT
+          # O erro do registro e do Docker sobre a imagem pode trazer texto do produto.
           if [ "$LOGIN" = "true" ]; then
             mkdir -p "$config"
             printf '%s' "$TOKEN" | docker --config "$config" login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
-            docker --config "$config" pull --quiet "$IMAGE"
+            "$untrusted" docker --config "$config" pull --quiet "$IMAGE"
           else
-            docker pull --quiet "$IMAGE"
+            "$untrusted" docker pull --quiet "$IMAGE"
           fi
 
       # A rede é do serviço e das dependências nos dois perfis; o coletor só a usa.
@@ -234,29 +243,39 @@ jobs:
           [ "$ready" = "true" ] || { echo "::error::o coletor não ficou pronto em 30 s"; exit 1; }
 
       # As dependências sobem pelo arquivo de quem chama, e entram na rede do teste
-      # com o nome que têm no arquivo: é por esse nome que o serviço as acha.
+      # com o nome que têm no arquivo: é por esse nome que o serviço as acha. O arquivo é
+      # do produto, e o que o Docker diz dele é mostrado como texto do produto.
       - name: subir as dependências
         if: inputs.compose_file != ''
         run: |
-          docker compose -p "$NAME" -f "$COMPOSE_FILE_PATH" up --detach --wait --quiet-pull
-          for container in $(docker compose -p "$NAME" -f "$COMPOSE_FILE_PATH" ps --quiet); do
+          untrusted="$RUNNER_TEMP/check-observability/scripts/untrusted-output.sh"
+          errors="$RUNNER_TEMP/check-observability/compose-ps.err"
+          "$untrusted" docker compose -p "$NAME" -f "$COMPOSE_FILE_PATH" up --detach --wait --quiet-pull
+          containers="$(docker compose -p "$NAME" -f "$COMPOSE_FILE_PATH" ps --quiet 2>"$errors")" || {
+            "$untrusted" cat "$errors"
+            echo "::error::não deu para listar as dependências"
+            exit 1
+          }
+          for container in $containers; do
             alias="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$container")"
-            docker network connect --alias "$alias" "$NAME" "$container"
+            "$untrusted" docker network connect --alias "$alias" "$NAME" "$container"
           done
 
       # As variáveis são as que a plataforma injeta, com valores de teste. O ambiente
-      # é `test`, da lista fechada do padrão.
+      # é `test`, da lista fechada do padrão. O erro de partida do contêiner pode trazer
+      # texto da configuração da imagem; com ele, sai no log também o id do contêiner.
       - name: subir o serviço
         env:
           NAMESPACE: ${{ steps.inputs.outputs.namespace }}
           VERSION: ${{ steps.inputs.outputs.version }}
         run: |
+          untrusted="$RUNNER_TEMP/check-observability/scripts/untrusted-output.sh"
           args=()
           while IFS= read -r line; do
             [ -z "$line" ] && continue
             args+=(--env "$line")
           done <<<"$SERVICE_ENV"
-          docker run --detach --name "$NAME-service" --network "$NAME" \
+          "$untrusted" docker run --detach --name "$NAME-service" --network "$NAME" \
             --publish "127.0.0.1::$PORT" \
             "${args[@]}" \
             --env "PORT=$PORT" \
@@ -265,7 +284,7 @@ jobs:
             --env "OTEL_RESOURCE_ATTRIBUTES=service.namespace=$NAMESPACE,service.version=$VERSION,service.instance.id=$SERVICE-check,deployment.environment.name=test" \
             --env "OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318" \
             --env "OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf" \
-            "$IMAGE" >/dev/null
+            "$IMAGE"
 
       - name: fazer os pedidos
         run: |
@@ -331,30 +350,37 @@ jobs:
           fi
 
       # Os valores são os que o passo "subir o serviço" injetou: um serviço que
-      # escreve a própria identidade no código não passa.
+      # escreve a própria identidade no código não passa. Os achados trazem valores lidos
+      # do que o serviço gravou: o script os escapa, e a saída dele é mostrada como texto
+      # do produto.
       - name: conferir
         env:
           NAMESPACE: ${{ steps.inputs.outputs.namespace }}
           VERSION: ${{ steps.inputs.outputs.version }}
         run: |
-          node "$RUNNER_TEMP/check-observability/scripts/check-telemetry.mjs" --profile="$PROFILE" \
-            "$RUNNER_TEMP/check-observability/out" "$SERVICE" \
-            "service.namespace=$NAMESPACE" "service.version=$VERSION" \
-            "service.instance.id=$SERVICE-check" "deployment.environment.name=test"
+          "$RUNNER_TEMP/check-observability/scripts/untrusted-output.sh" \
+            node "$RUNNER_TEMP/check-observability/scripts/check-telemetry.mjs" --profile="$PROFILE" \
+              "$RUNNER_TEMP/check-observability/out" "$SERVICE" \
+              "service.namespace=$NAMESPACE" "service.version=$VERSION" \
+              "service.instance.id=$SERVICE-check" "deployment.environment.name=test"
 
       # A saída do serviço e do coletor, para quem lê a execução que falhou. Só a
       # saída padrão de erro do serviço e o fim do coletor: o registro do serviço já
-      # foi conferido, e não é copiado para o log do job.
+      # foi conferido, e não é copiado para o log do job. As duas podem trazer texto
+      # do produto: a do coletor, ao citar o que recebeu.
       - name: mostrar o que falhou
         if: failure()
         run: |
+          untrusted="$RUNNER_TEMP/check-observability/scripts/untrusted-output.sh"
           echo "== saída de erro do serviço"
-          tail -n 50 "$RUNNER_TEMP/check-observability/out/stderr.log" 2>/dev/null || true
+          if [ -f "$RUNNER_TEMP/check-observability/out/stderr.log" ]; then
+            "$untrusted" tail -n 50 "$RUNNER_TEMP/check-observability/out/stderr.log" || true
+          fi
           echo "== o que foi recolhido"
           wc -c "$RUNNER_TEMP/check-observability/out"/* 2>/dev/null || true
           if [ "$PROFILE" = "service" ]; then
             echo "== coletor"
-            docker logs --tail 50 "$NAME-collector" 2>&1 || true
+            "$untrusted" docker logs --tail 50 "$NAME-collector" || true
           fi
 
       - name: derrubar tudo

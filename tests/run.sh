@@ -66,6 +66,51 @@ MOCK
 chmod +x "$tmp/bin/uname"
 chmod +x "$tmp/bin/curl" "$tmp/bin/sleep"
 
+# Lê a saída do último caso como o runner do GitHub a lê: quebra a linha em \n, em \r\n
+# e em \r sozinho, e tira do começo o espaço, inclusive o do Unicode. Acusa a linha que
+# o runner tomaria por comando do workflow (começa com ::), o \r sozinho e o ##[.
+# Com --wrapped, a saída tem de ser a de untrusted-output.sh: a primeira linha para os
+# comandos com uma marca de 32 hex, a última os retoma com a mesma marca, e entre as
+# duas o ::, que o runner não lê ali, é aceito; a marca não aparece no meio.
+cat >"$tmp/commands.mjs" <<'CHECK'
+import { readFileSync } from "node:fs";
+const wrapped = process.argv[2] === "--wrapped";
+const text = readFileSync(process.argv[wrapped ? 3 : 2], "utf8");
+const problems = [];
+if (/\r(?!\n)/.test(text)) problems.push("um \\r sozinho");
+if (text.includes("##[")) problems.push("um ##[");
+const lines = text.split(/\r\n|\r|\n/);
+if (lines.at(-1) === "") lines.pop();
+let inner = lines;
+if (wrapped) {
+  const stop = /^::stop-commands::([0-9a-f]{32})$/.exec(lines[0] ?? "");
+  if (!stop) problems.push("a primeira linha não para os comandos com uma marca de 32 hex");
+  const token = stop ? stop[1] : "";
+  if (lines.at(-1) !== "::" + token + "::") problems.push("a última linha não retoma os comandos com a mesma marca");
+  inner = lines.slice(1, -1);
+  if (token && inner.some((line) => line.includes(token))) problems.push("a marca aparece no meio");
+} else {
+  for (const line of inner) {
+    if (line.replace(/^[\s\u0085]+/u, "").startsWith("::")) problems.push("linha que o runner lê como comando: " + JSON.stringify(line));
+  }
+}
+if (problems.length > 0) {
+  console.log(problems.join("\n"));
+  process.exit(1);
+}
+CHECK
+
+# no_commands confere que a saída do último caso não traz nada que o runner tome por
+# comando do workflow.
+no_commands() {
+  if ! node "$tmp/commands.mjs" "$@" "$tmp/log" >"$tmp/commands.log" 2>&1; then
+    echo "FALHOU: a saída do último caso forja comando do workflow"
+    sed 's/^/    /' "$tmp/commands.log"
+    sed 's/^/    /' "$tmp/log"
+    failures=$((failures + 1))
+  fi
+}
+
 expect() {
   local want="$1" title="$2" got
   shift 2
@@ -100,6 +145,7 @@ check_image="$root/scripts/check-image.sh"
 install_grype="$root/scripts/install-grype.sh"
 request_deploy="$root/scripts/request-deploy.sh"
 check_telemetry="$root/scripts/check-telemetry.mjs"
+untrusted_output="$root/scripts/untrusted-output.sh"
 
 echo "== check-dockerfile"
 expect 0 "todo FROM com digest" "$check_dockerfile" "$root/tests/dockerfiles/good/Dockerfile"
@@ -223,8 +269,56 @@ if grep -q '^::' "$tmp/log"; then
   sed 's/^/    /' "$tmp/log"
   failures=$((failures + 1))
 fi
+no_commands
+# Um valor lido da telemetria do produto vai para o achado escapado, numa linha só: com
+# \n, \r e espaço do Unicode antes do ::, não forja comando, e o achado ainda se lê.
+expect 1 "valores da telemetria com quebra de linha" node "$check_telemetry" "$telemetry/forged-values" acme-api deployment.environment.name=test
+said 'traces: deployment.environment.name é "test\n::error::forged\r::add-mask::x\n'
+said 'esperado "test"'
+said 'fora de production, staging, test, development'
+said 'span "GET /\n::error::span": o atributo http.request.header.cookie não pode sair do serviço'
+said 'métrica "x\r::error::metric": o atributo http.request.header.authorization não pode sair do serviço'
+no_commands
+expect 1 "static: valor de campo com quebra de linha" node "$check_telemetry" --profile=static "$telemetry/static-forged-value" acme-web
+said 'stdout.log, linha 4: url.path traz a consulta da URL'
+no_commands
 expect 2 "perfil desconhecido" node "$check_telemetry" --profile=other "$telemetry/good" acme-api
 expect 0 "sem perfil, o de serviço" node "$check_telemetry" "$telemetry/good" acme-api
+
+echo "== untrusted-output"
+# A saída do produto passa pelo log do job entre ::stop-commands:: e a retomada, com o
+# \r e o ##[ à vista, e a última linha sem quebra não engole a retomada.
+expect 0 "saída do produto entre a parada e a retomada" "$untrusted_output" \
+  printf 'a\n::error::x\r::add-mask::y\r\n\302\240::warning::z ##[group]g\n###[endgroup]\nsem quebra'
+no_commands --wrapped
+said 'a'
+said '::error::x\r::add-mask::y'
+said '::warning::z #\u0023[group]g'
+said '##\u0023[endgroup]'
+said 'sem quebra'
+first="$(head -n 1 "$tmp/log")"
+expect 0 "outra execução, outra marca" "$untrusted_output" printf 'b\n'
+no_commands --wrapped
+if [ "$(head -n 1 "$tmp/log")" = "$first" ]; then
+  echo "FALHOU: duas execuções usaram a mesma marca"
+  failures=$((failures + 1))
+fi
+# O comando que falha sai com o próprio código, e a retomada vem mesmo assim: os
+# ::error:: do workflow, depois, voltam a valer. A saída de erro passa pelo mesmo lugar.
+expect 7 "o comando falha" "$untrusted_output" sh -c 'echo saída; echo ::error::erro >&2; exit 7'
+no_commands --wrapped
+said '::error::erro'
+expect 127 "o comando não existe" "$untrusted_output" command-that-does-not-exist
+no_commands --wrapped
+expect 0 "comando sem saída" "$untrusted_output" true
+no_commands --wrapped
+if [ "$(wc -l <"$tmp/log" | tr -d ' ')" -ne 2 ]; then
+  echo "FALHOU: sem saída, o log tem só a parada e a retomada"
+  sed 's/^/    /' "$tmp/log"
+  failures=$((failures + 1))
+fi
+expect 2 "sem comando" "$untrusted_output"
+said 'uso:'
 
 echo "== install-grype"
 # A soma fixada é a do pacote amd64: noutra arquitetura, recusa antes de baixar.
