@@ -181,6 +181,16 @@ expect 1 "static: trace_id fora da forma" node "$check_telemetry" --profile=stat
 said 'trace_id fora da forma'
 expect 1 "static: id sem cabeçalho" node "$check_telemetry" --profile=static "$telemetry/static-id-without-header" acme-web
 said 'nenhuma linha de pedido sem trace_id'
+expect 1 "static: trace_id em maiúsculas" node "$check_telemetry" --profile=static "$telemetry/static-uppercase-trace-id" acme-web
+said 'trace_id fora da forma'
+expect 1 "static: span_id fora da forma" node "$check_telemetry" --profile=static "$telemetry/static-bad-span-id" acme-web
+said 'span_id fora da forma'
+expect 1 "static: duration_ms em texto" node "$check_telemetry" --profile=static "$telemetry/static-duration-text" acme-web
+said 'duration_ms não é um número'
+expect 2 "static: traceparent fora da forma" node "$check_telemetry" --profile=static "$telemetry/static-bad-traceparent" acme-web
+said 'traceparent: fora da forma'
+expect 2 "static: falta o arquivo traceparent" node "$check_telemetry" --profile=static "$telemetry/static-no-traceparent-file" acme-web
+said 'falta o arquivo traceparent'
 expect 2 "perfil desconhecido" node "$check_telemetry" --profile=other "$telemetry/good" acme-api
 expect 0 "sem perfil, o de serviço" node "$check_telemetry" "$telemetry/good" acme-api
 

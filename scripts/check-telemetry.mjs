@@ -61,6 +61,10 @@ for (const file of files) {
   if (!existsSync(join(directory, file))) fail(2, `falta o arquivo ${file} em ${directory}`);
 }
 const read = (file) => readFileSync(join(directory, file), "utf8");
+// No perfil static o traceparent que o workflow enviou tem de estar na forma antes de
+// qualquer achado: arquivo ruim é erro de uso (2), não achado.
+const traceparent = isStatic ? /^00-([0-9a-f]{32})-([0-9a-f]{16})-01$/.exec(read("traceparent").trim()) : null;
+if (isStatic && !traceparent) fail(2, "traceparent: fora da forma 00-<32 hex>-<16 hex>-01");
 const lines = (file) => read(file).split("\n").filter((line) => line.trim() !== "");
 
 // O que todo recurso de trace e de métrica carrega.
@@ -133,77 +137,86 @@ const checkNames = (where, attributes, extra) => {
 };
 
 const traceIds = new Set();
-if (!isStatic) {
-// Traces.
-let serverSpans = 0;
-for (const request of parse("traces.jsonl")) {
-  for (const resourceSpans of request.resourceSpans ?? []) {
-    checkResource("traces", resourceSpans.resource);
-    for (const scope of resourceSpans.scopeSpans ?? []) {
-      for (const span of scope.spans ?? []) {
-        if (span.traceId) traceIds.add(String(span.traceId).toLowerCase());
-        if (span.kind === 2 || span.kind === "SPAN_KIND_SERVER") serverSpans += 1;
-        const attributes = toMap(span.attributes);
-        checkNames(`span "${span.name}"`, attributes);
-        for (const key of ["http.route", "url.path"]) {
-          if (healthRoutes.includes(attributes.get(key))) {
-            found(`span "${span.name}": pedido de saúde (${attributes.get(key)}) não gera span`);
+const checkCollector = () => {
+  // Traces.
+  let serverSpans = 0;
+  for (const request of parse("traces.jsonl")) {
+    for (const resourceSpans of request.resourceSpans ?? []) {
+      checkResource("traces", resourceSpans.resource);
+      for (const scope of resourceSpans.scopeSpans ?? []) {
+        for (const span of scope.spans ?? []) {
+          if (span.traceId) traceIds.add(String(span.traceId).toLowerCase());
+          if (span.kind === 2 || span.kind === "SPAN_KIND_SERVER") serverSpans += 1;
+          const attributes = toMap(span.attributes);
+          checkNames(`span "${span.name}"`, attributes);
+          for (const key of ["http.route", "url.path"]) {
+            if (healthRoutes.includes(attributes.get(key))) {
+              found(`span "${span.name}": pedido de saúde (${attributes.get(key)}) não gera span`);
+            }
           }
+          for (const event of span.events ?? []) checkNames(`span "${span.name}"`, toMap(event.attributes));
         }
-        for (const event of span.events ?? []) checkNames(`span "${span.name}"`, toMap(event.attributes));
       }
     }
   }
-}
-if (serverSpans === 0) found("traces: nenhum span de servidor chegou ao coletor");
+  if (serverSpans === 0) found("traces: nenhum span de servidor chegou ao coletor");
 
-// Métricas.
-let durationPoints = 0;
-for (const request of parse("metrics.jsonl")) {
-  for (const resourceMetrics of request.resourceMetrics ?? []) {
-    checkResource("métricas", resourceMetrics.resource);
-    for (const scope of resourceMetrics.scopeMetrics ?? []) {
-      for (const metric of scope.metrics ?? []) {
-        const data = metric.histogram ?? metric.exponentialHistogram ?? metric.sum ?? metric.gauge ?? metric.summary;
-        const points = data?.dataPoints ?? [];
-        if (metric.name === "http.server.request.duration") durationPoints += points.length;
-        for (const point of points) {
-          const attributes = toMap(point.attributes);
-          checkNames(`métrica ${metric.name}`, attributes);
-          if (healthRoutes.includes(attributes.get("http.route"))) {
-            found(`métrica ${metric.name}: pedido de saúde (${attributes.get("http.route")}) não gera ponto`);
+  // Métricas.
+  let durationPoints = 0;
+  for (const request of parse("metrics.jsonl")) {
+    for (const resourceMetrics of request.resourceMetrics ?? []) {
+      checkResource("métricas", resourceMetrics.resource);
+      for (const scope of resourceMetrics.scopeMetrics ?? []) {
+        for (const metric of scope.metrics ?? []) {
+          const data = metric.histogram ?? metric.exponentialHistogram ?? metric.sum ?? metric.gauge ?? metric.summary;
+          const points = data?.dataPoints ?? [];
+          if (metric.name === "http.server.request.duration") durationPoints += points.length;
+          for (const point of points) {
+            const attributes = toMap(point.attributes);
+            checkNames(`métrica ${metric.name}`, attributes);
+            if (healthRoutes.includes(attributes.get("http.route"))) {
+              found(`métrica ${metric.name}: pedido de saúde (${attributes.get("http.route")}) não gera ponto`);
+            }
           }
         }
       }
     }
   }
-}
-if (durationPoints === 0) found("métricas: nenhum ponto de http.server.request.duration chegou ao coletor");
-}
+  if (durationPoints === 0) found("métricas: nenhum ponto de http.server.request.duration chegou ao coletor");
+};
 
 // Registro.
 const hex32 = /^[0-9a-f]{32}$/;
 const hex16 = /^[0-9a-f]{16}$/;
-if (!isStatic) {
+
+// Confere o que as duas formas de registro têm em comum: a linha é um objeto JSON, tem
+// os campos pedidos e nenhum nome recusado. Devolve o objeto, ou null se a linha não é um.
+const checkRecord = (line, index, requiredKeys) => {
+  const where = `stdout.log, linha ${index + 1}`;
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    record = null;
+  }
+  if (record === null || typeof record !== "object" || Array.isArray(record)) {
+    found(`${where}: não é um objeto JSON`);
+    return null;
+  }
+  for (const key of requiredKeys) {
+    if (!(key in record)) found(`${where}: falta o campo ${key}`);
+  }
+  for (const key of Object.keys(record)) {
+    if (isRefused(key, refusedInLog)) found(`${where}: o campo ${key} não pode sair do serviço`);
+  }
+  return record;
+};
+
+const checkServiceLog = () => {
   let correlated = false;
   lines("stdout.log").forEach((line, index) => {
-    const where = `stdout.log, linha ${index + 1}`;
-    let record;
-    try {
-      record = JSON.parse(line);
-    } catch {
-      record = null;
-    }
-    if (record === null || typeof record !== "object" || Array.isArray(record)) {
-      found(`${where}: não é um objeto JSON`);
-      return;
-    }
-    for (const key of ["time", "level", "msg"]) {
-      if (!(key in record)) found(`${where}: falta o campo ${key}`);
-    }
-    for (const key of Object.keys(record)) {
-      if (isRefused(key, refusedInLog)) found(`${where}: o campo ${key} não pode sair do serviço`);
-    }
+    const record = checkRecord(line, index, ["time", "level", "msg"]);
+    if (record === null) return;
     if (
       typeof record.trace_id === "string" &&
       hex32.test(record.trace_id) &&
@@ -215,37 +228,24 @@ if (!isStatic) {
     }
   });
   if (!correlated) found("registro: nenhuma linha do registro tem o trace_id de um trace recebido, com o span_id");
-}
+};
 
 // Perfil static: o registro é a única telemetria do serviço.
-const checkStatic = () => {
-  const traceparent = /^00-([0-9a-f]{32})-([0-9a-f]{16})-01$/.exec(read("traceparent").trim());
-  if (!traceparent) fail(2, "traceparent: fora da forma 00-<32 hex>-<16 hex>-01");
+const requestKeys = ["time", "level", "msg", "http.request.method", "url.path", "http.response.status_code", "duration_ms"];
+const checkStaticLog = () => {
   const [, sentTrace, sentSpan] = traceparent;
   let matched = false;
   let withoutId = false;
   lines("stdout.log").forEach((line, index) => {
     const where = `stdout.log, linha ${index + 1}`;
-    let record;
+    let isRequest = false;
     try {
-      record = JSON.parse(line);
+      isRequest = JSON.parse(line)?.msg === "request";
     } catch {
-      record = null;
+      // checkRecord acha a linha que não é JSON.
     }
-    if (record === null || typeof record !== "object" || Array.isArray(record)) {
-      found(`${where}: não é um objeto JSON`);
-      return;
-    }
-    const isRequest = record.msg === "request";
-    const keys = isRequest
-      ? ["time", "level", "msg", "http.request.method", "url.path", "http.response.status_code", "duration_ms"]
-      : ["time", "level", "msg"];
-    for (const key of keys) {
-      if (!(key in record)) found(`${where}: falta o campo ${key}`);
-    }
-    for (const key of Object.keys(record)) {
-      if (isRefused(key, refusedInLog)) found(`${where}: o campo ${key} não pode sair do serviço`);
-    }
+    const record = checkRecord(line, index, isRequest ? requestKeys : ["time", "level", "msg"]);
+    if (record === null) return;
     if ("trace_id" in record && !(typeof record.trace_id === "string" && hex32.test(record.trace_id))) {
       found(`${where}: trace_id fora da forma`);
     }
@@ -266,13 +266,18 @@ const checkStatic = () => {
   if (!withoutId) found("registro: nenhuma linha de pedido sem trace_id");
 };
 
+if (isStatic) {
+  checkStaticLog();
+} else {
+  checkCollector();
+  checkServiceLog();
+}
+
 // Saúde.
 for (const probe of ["healthz", "readyz"]) {
   const code = read(probe).trim();
   if (code !== "200") found(`saúde: ${probe} respondeu ${code || "nada"}, esperado 200`);
 }
-
-if (isStatic) checkStatic();
 
 if (findings.length > 0) {
   for (const finding of findings) console.error(`${name}: ${finding}`);
