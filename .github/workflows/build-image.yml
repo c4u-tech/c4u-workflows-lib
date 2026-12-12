@@ -4,11 +4,13 @@ name: build-image
 # ao repositório de estado. É chamado com `uses:` pelo repositório do produto, uma
 # vez por serviço.
 #
-# Quem chama dá as permissões do job: contents: read, packages: write e
-# id-token: write. A última serve só para este workflow descobrir em que commit ele
-# mesmo está, e buscar os próprios scripts nesse commit.
+# Quem chama dá as permissões do job: contents: read, packages: write, id-token: write
+# e, com reuse_paths, attestations: write. O id-token serve para este workflow
+# descobrir em que commit ele mesmo está, e buscar os próprios scripts nesse commit, e
+# para assinar a atestação. Este workflow não declara permissões: uma declarada aqui e
+# não dada por quem chama faria a execução falhar antes de começar, mesmo sem uso.
 #
-# Só duas ações, as duas do GitHub e fixadas por commit. O resto são comandos do
+# Só três ações, as três do GitHub e fixadas por commit. O resto são comandos do
 # Docker, curl e um binário conferido por soma. Nenhuma entrada é interpolada num
 # comando: todas chegam por variável de ambiente e são conferidas antes do uso.
 on:
@@ -192,7 +194,10 @@ jobs:
       # entradas iguais, nesta ordem. A soma que falha derruba o job: quem pediu o
       # reaproveitamento com um caminho errado não o perde em silêncio. Qualquer falha
       # do pull leva à construção; só a que não é "não encontrada" ganha um aviso. O
-      # contexto e os argumentos de construção entram na soma, além dos arquivos.
+      # contexto e os argumentos de construção entram na soma, além dos arquivos. A
+      # imagem achada só é aceita com a etiqueta da soma e com a atestação de
+      # procedência deste workflow, do mesmo repositório e do mesmo ref; recusada, é
+      # construída, com um aviso.
       - name: somar as entradas
         id: sum
         if: steps.inputs.outputs.reuse == 'true'
@@ -223,14 +228,20 @@ jobs:
         if: steps.inputs.outputs.reuse == 'true'
         env:
           SUM: ${{ steps.sum.outputs.sum }}
+          SIGNER_REPOSITORY: ${{ steps.self.outputs.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           errors="$(mktemp)"
           trap 'rm -f "$errors"' EXIT
-          verdict="$("$RUNNER_TEMP/build-image/scripts/reuse-image.sh" "$IMAGE" "$TAG" "$SUM" 2>"$errors")" || { cat "$errors"; exit 1; }
+          verdict="$("$RUNNER_TEMP/build-image/scripts/reuse-image.sh" \
+            "$IMAGE" "$TAG" "$SUM" "$GITHUB_REPOSITORY" "$SIGNER_REPOSITORY" "$GITHUB_REF" 2>"$errors")" || { cat "$errors"; exit 1; }
           cat "$errors"
           [[ "$verdict" == hit || "$verdict" == miss ]] || { echo "::error::veredito da busca ilegível"; exit 1; }
           if grep -q '^reuse-image: a busca falhou por outro motivo$' "$errors"; then
             echo "Aviso: a busca da imagem de entradas iguais falhou por outro motivo que não a ausência dela; a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
+          fi
+          if grep -q '^reuse-image: recusada: ' "$errors"; then
+            echo "Aviso: a imagem sob in-$SUM foi recusada ($(grep -m 1 '^reuse-image: recusada: ' "$errors" | sed 's/^reuse-image: recusada: //')); a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
           fi
           echo "hit=$([ "$verdict" = hit ] && echo true || echo false)" >>"$GITHUB_OUTPUT"
 
@@ -238,12 +249,18 @@ jobs:
         if: steps.reuse.outputs.hit != 'true'
         env:
           DOCKERFILE_PATH: ${{ steps.inputs.outputs.dockerfile }}
+          REUSE: ${{ steps.inputs.outputs.reuse }}
+          SUM: ${{ steps.sum.outputs.sum }}
         run: |
           args=()
           while IFS= read -r line; do
             [ -z "$line" ] && continue
             args+=(--build-arg "$line")
           done <<<"$BUILD_ARGS"
+          # A soma fica na configuração da imagem, e a atestação do digest a cobre.
+          if [ "$REUSE" = true ]; then
+            args+=(--label "tech.coding4u.input-sum=$SUM")
+          fi
           docker build --pull \
             -f "$DOCKERFILE_PATH" \
             "${args[@]}" \
@@ -278,10 +295,6 @@ jobs:
           SUM: ${{ steps.sum.outputs.sum }}
         run: |
           docker push "$IMAGE:$TAG"
-          if [ "$REUSE" = true ] && [ "$HIT" != true ]; then
-            docker tag "$IMAGE:$TAG" "$IMAGE:in-$SUM"
-            docker push "$IMAGE:in-$SUM"
-          fi
           digest="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$TAG" | grep -F "$IMAGE@" | head -n 1)"
           digest="${digest##*@}"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::não foi possível ler o digest publicado"; exit 1; }
@@ -293,6 +306,37 @@ jobs:
           else
             echo "Construída: $IMAGE@$digest (entradas in-$SUM)" >>"$GITHUB_STEP_SUMMARY"
           fi
+
+      # A imagem construída com reuse_paths ganha a atestação de procedência, guardada
+      # na API de atestações do GitHub, e só depois a marca in-<soma>. A imagem
+      # reaproveitada já foi atestada quando foi construída. Uma atestação que falha
+      # (repositório privado fora do GitHub Enterprise Cloud, permissão
+      # attestations: write que falta) não derruba o job: a imagem já publicada segue
+      # para a implantação, e a in-<soma> não é publicada, porque nenhuma execução
+      # seguinte a aceitaria.
+      # v4.2.2
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        id: attest
+        if: inputs.push && steps.inputs.outputs.reuse == 'true' && steps.reuse.outputs.hit != 'true'
+        continue-on-error: true
+        with:
+          subject-name: ${{ inputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: false
+
+      - name: marcar as entradas
+        if: inputs.push && steps.inputs.outputs.reuse == 'true' && steps.reuse.outputs.hit != 'true'
+        env:
+          ATTESTED: ${{ steps.attest.outcome }}
+          SUM: ${{ steps.sum.outputs.sum }}
+        run: |
+          if [ "$ATTESTED" != success ]; then
+            echo "::warning::a atestação de procedência falhou; a marca in-<soma> não foi publicada e a próxima execução constrói de novo"
+            echo "Aviso: a atestação de procedência falhou; in-$SUM não foi publicada, e o reaproveitamento não acontece até ela funcionar" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          docker tag "$IMAGE:$TAG" "$IMAGE:in-$SUM"
+          docker push "$IMAGE:in-$SUM"
 
       # O runner pode ser persistente: a credencial não fica no disco dele.
       - name: sair do registro
