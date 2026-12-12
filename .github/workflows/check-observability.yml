@@ -11,6 +11,11 @@ name: check-observability
 # workflow descobrir em que commit ele mesmo está, e buscar o próprio script nesse
 # commit.
 #
+# A entrada `profile` escolhe o que se confere: `service` (o padrão) sobe um coletor e
+# confere traces, métricas e registro; `static`, para o contêiner que só serve arquivos,
+# não sobe coletor e confere só o registro e a saúde, e a imagem tem de silenciar sozinha
+# o texto de partida, porque nada além das variáveis listadas aqui é injetado.
+#
 # Só uma ação, do GitHub e fixada por commit. O resto são comandos do Docker, curl e
 # node. Nenhuma entrada é interpolada num comando: todas chegam por variável de
 # ambiente e são conferidas antes do uso.
@@ -251,13 +256,9 @@ jobs:
             [ -z "$line" ] && continue
             args+=(--env "$line")
           done <<<"$SERVICE_ENV"
-          # O nginx do perfil static não escreve o texto das mensagens de partida.
-          quiet=()
-          [ "$PROFILE" = "static" ] && quiet=(--env NGINX_ENTRYPOINT_QUIET_LOGS=1)
           docker run --detach --name "$NAME-service" --network "$NAME" \
             --publish "127.0.0.1::$PORT" \
             "${args[@]}" \
-            "${quiet[@]}" \
             --env "PORT=$PORT" \
             --env "POD_NAME=$SERVICE-check" \
             --env "OTEL_SERVICE_NAME=$SERVICE" \
@@ -283,22 +284,31 @@ jobs:
           done
           code /healthz >"$out/healthz"
           code /readyz >"$out/readyz"
-          # No perfil static o primeiro pedido leva um traceparent gerado aqui, e o par
-          # fica em $out/traceparent: a conferência o procura no registro de pedidos.
-          trace_args=()
+          # No perfil static os três pedidos são: (1) com um traceparent gerado aqui, cujo
+          # par fica em $out/traceparent para a conferência o procurar no registro; (2) com
+          # uma consulta na URL e sem cabeçalho; (3) com um traceparent malformado, o mesmo
+          # par com o trace id em maiúsculas, que um servidor correto não copia para o
+          # registro. No perfil service os três vão ao mesmo caminho, sem cabeçalho.
+          paths=("$REQUEST_PATH" "$REQUEST_PATH" "$REQUEST_PATH")
+          headers=("" "" "")
           if [ "$PROFILE" = "static" ]; then
-            traceparent="$(node -e 'const c = require("crypto"); console.log("00-" + c.randomBytes(16).toString("hex") + "-" + c.randomBytes(8).toString("hex") + "-01")')"
-            printf '%s\n' "$traceparent" >"$out/traceparent"
-            trace_args=(-H "traceparent: $traceparent")
+            trace="$(node -e 'console.log(require("crypto").randomBytes(16).toString("hex"))')"
+            span="$(node -e 'console.log(require("crypto").randomBytes(8).toString("hex"))')"
+            printf '00-%s-%s-01\n' "$trace" "$span" >"$out/traceparent"
+            paths[1]="$REQUEST_PATH?check=1"
+            headers[0]="traceparent: 00-$trace-$span-01"
+            headers[2]="traceparent: 00-$(tr 'a-f' 'A-F' <<<"$trace")-$span-01"
           fi
-          for _ in 1 2 3; do
-            status="$(code "$REQUEST_PATH" "${trace_args[@]}")"
-            trace_args=()
-            [[ "$status" =~ ^2[0-9][0-9]$ ]] || { echo "::error::$REQUEST_PATH respondeu $status"; exit 1; }
+          for index in 0 1 2; do
+            header=()
+            [ -n "${headers[$index]}" ] && header=(-H "${headers[$index]}")
+            status="$(code "${paths[$index]}" "${header[@]}")"
+            [[ "$status" =~ ^2[0-9][0-9]$ ]] || { echo "::error::${paths[$index]} respondeu $status"; exit 1; }
           done
 
       # No SIGTERM o serviço envia o que ainda tem. Só depois o coletor para, e grava
       # o que recebeu.
+      # O coletor só existe no perfil service; no static só o serviço para.
       - name: parar o serviço e o coletor
         if: always()
         run: |

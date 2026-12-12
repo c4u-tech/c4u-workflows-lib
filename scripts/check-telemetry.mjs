@@ -130,9 +130,14 @@ const checkResource = (signal, resource) => {
   }
 };
 
+// Um nome que veio da telemetria do produto vai para um achado: o nome comum sai como
+// está; um que traz quebra de linha ou outro caractere estranho sai escapado, para que
+// não forje uma linha de comando do workflow no log do job.
+const show = (key) => (/^[\w.\-]+$/.test(key) ? key : JSON.stringify(key));
+
 const checkNames = (where, attributes, extra) => {
   for (const key of attributes.keys()) {
-    if (isRefused(key, extra)) found(`${where}: o atributo ${key} não pode sair do serviço`);
+    if (isRefused(key, extra)) found(`${where}: o atributo ${show(key)} não pode sair do serviço`);
   }
 };
 
@@ -204,10 +209,10 @@ const checkRecord = (line, index, requiredKeys) => {
     return null;
   }
   for (const key of requiredKeys) {
-    if (!(key in record)) found(`${where}: falta o campo ${key}`);
+    if (!(key in record)) found(`${where}: falta o campo ${show(key)}`);
   }
   for (const key of Object.keys(record)) {
-    if (isRefused(key, refusedInLog)) found(`${where}: o campo ${key} não pode sair do serviço`);
+    if (isRefused(key, refusedInLog)) found(`${where}: o campo ${show(key)} não pode sair do serviço`);
   }
   return record;
 };
@@ -234,6 +239,10 @@ const checkServiceLog = () => {
 const requestKeys = ["time", "level", "msg", "http.request.method", "url.path", "http.response.status_code", "duration_ms"];
 const checkStaticLog = () => {
   const [, sentTrace, sentSpan] = traceparent;
+  // Zeros em todos os dígitos não é um id válido.
+  const validTrace = (id) => typeof id === "string" && hex32.test(id) && !/^0+$/.test(id);
+  const validSpan = (id) => typeof id === "string" && hex16.test(id) && !/^0+$/.test(id);
+  let requests = 0;
   let matched = false;
   let withoutId = false;
   lines("stdout.log").forEach((line, index) => {
@@ -246,22 +255,28 @@ const checkStaticLog = () => {
     }
     const record = checkRecord(line, index, isRequest ? requestKeys : ["time", "level", "msg"]);
     if (record === null) return;
-    if ("trace_id" in record && !(typeof record.trace_id === "string" && hex32.test(record.trace_id))) {
-      found(`${where}: trace_id fora da forma`);
-    }
-    if ("span_id" in record && !(typeof record.span_id === "string" && hex16.test(record.span_id))) {
-      found(`${where}: span_id fora da forma`);
-    }
+    if ("trace_id" in record && !validTrace(record.trace_id)) found(`${where}: trace_id fora da forma`);
+    if ("span_id" in record && !validSpan(record.span_id)) found(`${where}: span_id fora da forma`);
     if (!isRequest) return;
+    requests += 1;
+    if ("trace_id" in record !== "span_id" in record) found(`${where}: trace_id e span_id vêm juntos`);
     if ("duration_ms" in record && typeof record.duration_ms !== "number") {
       found(`${where}: duration_ms não é um número`);
     }
-    if (healthRoutes.includes(record["url.path"])) {
-      found(`${where}: pedido de saúde (${record["url.path"]}) não gera linha`);
+    if ("http.response.status_code" in record && typeof record["http.response.status_code"] !== "number") {
+      found(`${where}: http.response.status_code não é um número`);
     }
+    const path = String(record["url.path"] ?? "");
+    if (path.includes("?")) found(`${where}: url.path traz a consulta da URL`);
+    const route = path.split("?")[0];
+    if (healthRoutes.includes(route)) found(`${where}: pedido de saúde (${route}) não gera linha`);
     if (record.trace_id === sentTrace && record.span_id === sentSpan) matched = true;
     if (!("trace_id" in record)) withoutId = true;
   });
+  if (requests === 0) {
+    found("registro: nenhuma linha com msg igual a request");
+    return;
+  }
   if (!matched) found("registro: nenhuma linha traz o trace_id e o span_id do traceparent enviado");
   if (!withoutId) found("registro: nenhuma linha de pedido sem trace_id");
 };

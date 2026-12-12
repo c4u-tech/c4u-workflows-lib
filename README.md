@@ -115,7 +115,7 @@ O serviço recebe as variáveis que a plataforma injeta, com valores de teste:
 | Recurso | Todo trace e toda métrica trazem `service.name`, `service.namespace`, `service.version`, `service.instance.id` e `deployment.environment.name`, com exatamente os valores que o workflow injetou: identidade escrita no código não passa |
 | Sinais | Chega pelo menos um span de servidor e um ponto de `http.server.request.duration` |
 | Registro | Toda linha da saída padrão é um objeto JSON com `time`, `level` e `msg`, e pelo menos uma traz o `trace_id` de um trace recebido, com o `span_id` |
-| Perfil `static` | Sem coletor: o workflow manda um `traceparent` no primeiro pedido, e a saída padrão tem de trazer o par `trace_id` e `span_id` dele num registro de pedido, e pelo menos um registro de pedido sem `trace_id`. `/healthz` e `/readyz` respondem 200. Não há span nem métrica a conferir |
+| Perfil `static` | Sem coletor: só a saída padrão e a saúde são conferidas, e não há span nem métrica. Um registro de pedido é a linha com `msg` igual a `request`, e traz `time`, `level`, `http.request.method`, `url.path`, `http.response.status_code` (número) e `duration_ms` (número); `trace_id` e `span_id` vêm juntos, na forma de 32 e 16 hex minúsculos e não nulos, e são omitidos, não vazios, quando não veio um cabeçalho válido. O workflow faz três pedidos: o primeiro com um `traceparent`, e o registro tem de trazer o par dele; o segundo com `?check=1` na URL e sem cabeçalho, e o `url.path` do registro não pode trazer a consulta; o terceiro com um `traceparent` malformado (o mesmo par com o trace id em maiúsculas), que o servidor não pode copiar. Tem de haver pelo menos um registro de pedido sem `trace_id`. Pedido de `/healthz` e de `/readyz` não é registrado. A imagem tem de silenciar o próprio texto de partida (na imagem oficial do nginx, `ENV NGINX_ENTRYPOINT_QUIET_LOGS=1`), porque o workflow não injeta nada além das variáveis listadas acima. `/healthz` e `/readyz` respondem 200 |
 | Saúde | `/healthz` e `/readyz` respondem 200, e não geram span nem ponto de métrica |
 | O que não sai do serviço | Cabeçalho de autorização ou de cookie e valor de parâmetro de consulta ao banco, em span, em métrica e no registro; no registro, também o endereço de quem pediu e a consulta da URL |
 
@@ -145,11 +145,18 @@ jobs:
 | `compose_file` | vazio | Arquivo do Docker Compose com as dependências do serviço. Cada uma entra na rede do teste com o nome que tem no arquivo |
 | `login` | `true` | Entrar no `ghcr.io` com o token do job, para baixar a imagem. Com imagem de outro registro, o workflow recusa: passe `false` |
 | `runner` | `ubuntu-latest` | Um rótulo, ou uma lista JSON de rótulos |
-| `profile` | `service` | `service` confere traces, métricas e registro. `static` é para o contêiner que só serve arquivos, sem lógica por pedido e sem dependência: não sobe coletor e confere só o registro e a saúde |
+| `profile` | `service` | Existe a partir da `v1.2.0`. `service` confere traces, métricas e registro. `static` é para o contêiner que só serve arquivos, sem lógica por pedido e sem dependência: não sobe coletor e confere só o registro e a saúde |
 
 Para um contêiner que só serve arquivos:
 
 ```yaml
+jobs:
+  observability:
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    uses: c4u-tech/c4u-workflows-lib/.github/workflows/check-observability.yml@<commit> # v1.2.0
     with:
       image: ghcr.io/<dono>/<produto>-web@sha256:<digest>
       service: <produto>-web

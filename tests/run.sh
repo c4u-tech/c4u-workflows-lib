@@ -191,6 +191,38 @@ expect 2 "static: traceparent fora da forma" node "$check_telemetry" --profile=s
 said 'traceparent: fora da forma'
 expect 2 "static: falta o arquivo traceparent" node "$check_telemetry" --profile=static "$telemetry/static-no-traceparent-file" acme-web
 said 'falta o arquivo traceparent'
+expect 0 "static: linha que não é pedido" node "$check_telemetry" --profile=static "$telemetry/static-non-request-line" acme-web
+expect 1 "static: o par só numa linha que não é pedido" node "$check_telemetry" --profile=static "$telemetry/static-echo-outside-request" acme-web
+said 'nenhuma linha traz o trace_id e o span_id do traceparent enviado'
+expect 0 "static: atributos de recurso são aceitos e ignorados" node "$check_telemetry" --profile=static "$telemetry/static-good" acme-web service.namespace=acme deployment.environment.name=test
+expect 1 "static: nenhuma linha de pedido" node "$check_telemetry" --profile=static "$telemetry/static-no-request-line" acme-web
+said 'registro: nenhuma linha com msg igual a request'
+if [ "$(grep -c 'nenhuma linha' "$tmp/log")" -ne 1 ]; then
+  echo "FALHOU: sem linha de pedido, o achado é um só"
+  sed 's/^/    /' "$tmp/log"
+  failures=$((failures + 1))
+fi
+expect 1 "static: consulta no url.path" node "$check_telemetry" --profile=static "$telemetry/static-query-in-path" acme-web
+said 'url.path traz a consulta da URL'
+expect 1 "static: saúde com consulta" node "$check_telemetry" --profile=static "$telemetry/static-health-query" acme-web
+said 'pedido de saúde (/healthz) não gera linha'
+expect 1 "static: status em texto" node "$check_telemetry" --profile=static "$telemetry/static-status-text" acme-web
+said 'http.response.status_code não é um número'
+expect 1 "static: span_id sem trace_id" node "$check_telemetry" --profile=static "$telemetry/static-span-without-trace" acme-web
+said 'trace_id e span_id vêm juntos'
+expect 1 "static: trace_id sem span_id" node "$check_telemetry" --profile=static "$telemetry/static-trace-without-span" acme-web
+said 'trace_id e span_id vêm juntos'
+expect 1 "static: trace_id só de zeros" node "$check_telemetry" --profile=static "$telemetry/static-zero-trace-id" acme-web
+said 'trace_id fora da forma'
+expect 1 "static: span_id só de zeros" node "$check_telemetry" --profile=static "$telemetry/static-zero-span-id" acme-web
+said 'span_id fora da forma'
+expect 1 "static: chave recusada com quebra de linha" node "$check_telemetry" --profile=static "$telemetry/static-forged-key" acme-web
+said 'o campo "db.query.parameter.x\n::error::forged" não pode sair do serviço'
+if grep -q '^::' "$tmp/log"; then
+  echo "FALHOU: uma chave da telemetria forjou uma linha de comando do workflow"
+  sed 's/^/    /' "$tmp/log"
+  failures=$((failures + 1))
+fi
 expect 2 "perfil desconhecido" node "$check_telemetry" --profile=other "$telemetry/good" acme-api
 expect 0 "sem perfil, o de serviço" node "$check_telemetry" "$telemetry/good" acme-api
 
