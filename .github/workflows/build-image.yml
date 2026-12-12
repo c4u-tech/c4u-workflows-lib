@@ -248,11 +248,11 @@ jobs:
             "$IMAGE" "$TAG" "$SUM" "$GITHUB_REPOSITORY" "$SIGNER_REPOSITORY" "$GITHUB_REF" 2>"$errors")" || { cat "$errors"; exit 1; }
           cat "$errors"
           [[ "$verdict" == miss || "$verdict" =~ ^hit\ sha256:[0-9a-f]{64}$ ]] || { echo "::error::veredito da busca ilegível"; exit 1; }
-          if grep -q '^reuse-image: a busca falhou por outro motivo$' "$errors"; then
+          if grep -q '^reuse-image: lookup failed$' "$errors"; then
             echo "Aviso: a busca da imagem de entradas iguais falhou por outro motivo que não a ausência dela; a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
           fi
-          if grep -q '^reuse-image: recusada: ' "$errors"; then
-            echo "Aviso: a imagem sob in-$SUM foi recusada ($(grep -m 1 '^reuse-image: recusada: ' "$errors" | sed 's/^reuse-image: recusada: //')); a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
+          if grep -q '^reuse-image: refused: ' "$errors"; then
+            echo "Aviso: a imagem sob in-$SUM foi recusada ($(grep -m 1 '^reuse-image: refused: ' "$errors" | sed 's/^reuse-image: refused: //')); a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
           fi
           # As linhas que o script escreve começam com reuse-image:; as das ferramentas,
           # com "| ". O motivo da recusa no resumo vem sempre do script.

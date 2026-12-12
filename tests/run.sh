@@ -883,47 +883,47 @@ done
 fixtures
 LABEL="$(printf 'd%.0s' $(seq 64))" reuse_check 0 "etiqueta de outra soma: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
-stderr_has "reuse-image: recusada: a etiqueta tech.coding4u.input-sum não é a soma buscada"
+stderr_has "reuse-image: refused: a etiqueta tech.coding4u.input-sum não é a soma buscada"
 gh_not_called "etiqueta diferente: o gh nem é chamado"
 no_tag "etiqueta diferente: tag nunca é chamado"
 
 fixtures
 LABEL="<no value>" reuse_check 0 "imagem sem a etiqueta: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
-stderr_has "reuse-image: recusada: a etiqueta tech.coding4u.input-sum não é a soma buscada"
+stderr_has "reuse-image: refused: a etiqueta tech.coding4u.input-sum não é a soma buscada"
 gh_not_called "sem etiqueta: o gh nem é chamado"
 no_tag "sem etiqueta: tag nunca é chamado"
 
 fixtures
 LABEL_FAIL=1 reuse_check 0 "a leitura da etiqueta falha: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
-stderr_has "reuse-image: recusada: a etiqueta tech.coding4u.input-sum não é a soma buscada"
+stderr_has "reuse-image: refused: a etiqueta tech.coding4u.input-sum não é a soma buscada"
 gh_not_called "leitura da etiqueta falha: o gh nem é chamado"
 
 fixtures
 IMAGE_ID="" reuse_check 0 "a imagem puxada não tem ID legível: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
-stderr_has "reuse-image: recusada: a imagem achada não se deixa ler"
+stderr_has "reuse-image: refused: a imagem achada não se deixa ler"
 gh_not_called "sem ID: o gh nem é chamado"
 no_tag "sem ID: tag nunca é chamado"
 
 fixtures
 GH_FAIL=1 GH_OUTPUT="Error: verifying with issuer: no matching attestations" reuse_check 0 "procedência recusada: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
-stderr_has "reuse-image: recusada: a atestação de procedência não foi aceita"
+stderr_has "reuse-image: refused: a atestação de procedência não foi aceita"
 stderr_has "| Error: verifying with issuer: no matching attestations"
 no_tag "procedência recusada: tag nunca é chamado"
 
 fixtures
 GH_MISSING=1 reuse_check 0 "sem gh: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
-stderr_has "reuse-image: recusada: a atestação de procedência não foi aceita"
+stderr_has "reuse-image: refused: a atestação de procedência não foi aceita"
 no_tag "sem gh: tag nunca é chamado"
 
 fixtures
 GH_SLEEP=5 REUSE_IMAGE_GH_TIMEOUT=1 reuse_check 0 "gh que não responde no prazo: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
-stderr_has "reuse-image: recusada: a atestação de procedência não foi aceita"
+stderr_has "reuse-image: refused: a atestação de procedência não foi aceita"
 no_tag "gh sem resposta: tag nunca é chamado"
 REUSE_IMAGE_GH_TIMEOUT=0 reuse_check 2 "recusa prazo do gh zero" "$img" v1 "$hex" "${ctx[@]}"
 REUSE_IMAGE_GH_TIMEOUT=x reuse_check 2 "recusa prazo do gh que não é número" "$img" v1 "$hex" "${ctx[@]}"
@@ -935,7 +935,7 @@ stdout_is "hit $pulled_digest"
 fixtures
 REPO_DIGESTS="" reuse_check 0 "imagem sem digest: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
-stderr_has "reuse-image: recusada: a imagem achada não tem digest no registro"
+stderr_has "reuse-image: refused: a imagem achada não tem digest no registro"
 gh_not_called "sem digest: o gh nem é chamado"
 no_tag "sem digest: tag nunca é chamado"
 
@@ -964,7 +964,7 @@ stderr_lacks "reuse-image:"
 fixtures
 PULL_ERROR="unauthorized: denied" reuse_check 0 "falha por outro motivo: sai com zero" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
-stderr_has "reuse-image: a busca falhou por outro motivo"
+stderr_has "reuse-image: lookup failed"
 stderr_has "unauthorized: denied"
 calls_are "docker pull $img:in-$hex" "outro motivo: tag e gh nunca são chamados"
 
@@ -988,18 +988,18 @@ stderr_inert "o erro do pull é desarmado"
 stderr_has "| ::error::plantado"
 stderr_has "| ::error::depois do cr"
 fixtures
-PULL_OUTPUT=$'::warning::do pull\nreuse-image: recusada: falsa' reuse_check 0 "saída do pull com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
+PULL_OUTPUT=$'::warning::do pull\nreuse-image: refused: falsa' reuse_check 0 "saída do pull com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is "hit $pulled_digest"
 stderr_inert "a saída do pull é desarmada"
-if grep -q '^reuse-image: recusada: ' "$tmp/reuse.err"; then
+if grep -q '^reuse-image: refused: ' "$tmp/reuse.err"; then
   echo "FALHOU: a saída do pull se passou por uma linha do script"
   failures=$((failures + 1))
 else echo "ok: a saída do pull não se passa por uma linha do script"; fi
 fixtures
-GH_FAIL=1 GH_OUTPUT=$'::error::do gh\rreuse-image: recusada: falsa' reuse_check 0 "saída do gh com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
+GH_FAIL=1 GH_OUTPUT=$'::error::do gh\rreuse-image: refused: falsa' reuse_check 0 "saída do gh com comando do workflow" "$img" v1 "$hex" "${ctx[@]}"
 stdout_is miss
 stderr_inert "a saída do gh é desarmada"
-if [ "$(grep -c '^reuse-image: recusada: ' "$tmp/reuse.err")" = 1 ] && grep -q '^reuse-image: recusada: a atestação' "$tmp/reuse.err"; then
+if [ "$(grep -c '^reuse-image: refused: ' "$tmp/reuse.err")" = 1 ] && grep -q '^reuse-image: refused: a atestação' "$tmp/reuse.err"; then
   echo "ok: só o script escreve a linha de recusa"
 else
   echo "FALHOU: a saída do gh se passou por uma linha de recusa"
@@ -1092,7 +1092,7 @@ stdout_is ""
 stderr_has "| push falhou"
 
 fixtures
-PUSH_OUTPUT=$'::error::do push\r##[warning]x\nreuse-image: recusada: falsa' push_check 3 "saída do push com comando do workflow" "$img" v1
+PUSH_OUTPUT=$'::error::do push\r##[warning]x\nreuse-image: refused: falsa' push_check 3 "saída do push com comando do workflow" "$img" v1
 stderr_inert "a saída do push é desarmada"
 
 push_check 2 "recusa imagem com marca" "$img:x" v1
