@@ -13,6 +13,15 @@ name: build-image
 # Só três ações, as três do GitHub e fixadas por commit. O resto são comandos do
 # Docker, curl e um binário conferido por soma. Nenhuma entrada é interpolada num
 # comando: todas chegam por variável de ambiente e são conferidas antes do uso.
+#
+# O Dockerfile, a construção e a imagem são do produto, e o registro é o que quem chama
+# escolheu. Todo passo que mostra no log texto que veio deles (os achados sobre o
+# Dockerfile e sobre a imagem, a saída do docker build, do docker login, do docker push e
+# do grype, e a saída de erro da busca da imagem de entradas iguais) o mostra por
+# scripts/untrusted-output.sh, que para os comandos do workflow com uma marca aleatória e
+# os retoma depois, também quando o comando falha. O push-image.sh e o reuse-image.sh
+# desarmam eles mesmos o que as ferramentas imprimem. Os ::error:: do próprio workflow
+# ficam fora desse trecho.
 on:
   workflow_call:
     inputs:
@@ -196,7 +205,9 @@ jobs:
         env:
           DOCKERFILE_PATH: ${{ steps.inputs.outputs.dockerfile }}
         run: |
-          "$RUNNER_TEMP/build-image/scripts/check-dockerfile.sh" "$DOCKERFILE_PATH"
+          untrusted="$RUNNER_TEMP/build-image/scripts/untrusted-output.sh"
+          # O achado cita o nome da imagem como está no Dockerfile.
+          "$untrusted" "$RUNNER_TEMP/build-image/scripts/check-dockerfile.sh" "$DOCKERFILE_PATH"
 
       # Com reuse_paths e push: a soma das entradas, o registro e a busca da imagem de
       # entradas iguais, nesta ordem. A soma que falha derruba o job: quem pediu o
@@ -232,7 +243,10 @@ jobs:
         env:
           TOKEN: ${{ github.token }}
           REGISTRY: ${{ steps.inputs.outputs.registry }}
-        run: printf '%s' "$TOKEN" | docker login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+        run: |
+          untrusted="$RUNNER_TEMP/build-image/scripts/untrusted-output.sh"
+          # O erro do login traz o que o registro respondeu.
+          printf '%s' "$TOKEN" | "$untrusted" docker login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
 
       - name: buscar a imagem de entradas iguais
         id: reuse
@@ -242,11 +256,17 @@ jobs:
           SIGNER_REPOSITORY: ${{ steps.self.outputs.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          untrusted="$RUNNER_TEMP/build-image/scripts/untrusted-output.sh"
           errors="$(mktemp)"
           trap 'rm -f "$errors"' EXIT
+          # A saída de erro traz o que o docker e o gh disseram da imagem achada. O script
+          # já desarma cada linha; aqui ela ainda sai com os comandos do workflow parados.
           verdict="$("$RUNNER_TEMP/build-image/scripts/reuse-image.sh" \
-            "$IMAGE" "$TAG" "$SUM" "$GITHUB_REPOSITORY" "$SIGNER_REPOSITORY" "$GITHUB_REF" 2>"$errors")" || { cat "$errors"; exit 1; }
-          cat "$errors"
+            "$IMAGE" "$TAG" "$SUM" "$GITHUB_REPOSITORY" "$SIGNER_REPOSITORY" "$GITHUB_REF" 2>"$errors")" || {
+            "$untrusted" cat "$errors"
+            exit 1
+          }
+          "$untrusted" cat "$errors"
           [[ "$verdict" == miss || "$verdict" =~ ^hit\ sha256:[0-9a-f]{64}$ ]] || { echo "::error::veredito da busca ilegível"; exit 1; }
           if grep -q '^reuse-image: lookup failed$' "$errors"; then
             echo "Aviso: a busca da imagem de entradas iguais falhou por outro motivo que não a ausência dela; a imagem será construída" >>"$GITHUB_STEP_SUMMARY"
@@ -272,6 +292,7 @@ jobs:
           REUSE: ${{ steps.inputs.outputs.reuse }}
           SUM: ${{ steps.sum.outputs.sum }}
         run: |
+          untrusted="$RUNNER_TEMP/build-image/scripts/untrusted-output.sh"
           args=()
           while IFS= read -r line; do
             [ -z "$line" ] && continue
@@ -281,7 +302,8 @@ jobs:
           if [ "$REUSE" = true ]; then
             args+=(--label "tech.coding4u.input-sum=$SUM")
           fi
-          docker build --pull \
+          # A saída da construção é a dos comandos do Dockerfile do produto.
+          "$untrusted" docker build --pull \
             -f "$DOCKERFILE_PATH" \
             "${args[@]}" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
@@ -291,20 +313,28 @@ jobs:
 
       - name: conferir a imagem
         run: |
-          "$RUNNER_TEMP/build-image/scripts/check-image.sh" "$(docker inspect --format '{{.Config.User}}' "$IMAGE:$TAG")"
+          untrusted="$RUNNER_TEMP/build-image/scripts/untrusted-output.sh"
+          # O achado cita o usuário como a imagem o declara.
+          user="$(docker inspect --format '{{.Config.User}}' "$IMAGE:$TAG")"
+          "$untrusted" "$RUNNER_TEMP/build-image/scripts/check-image.sh" "$user"
 
       # Falha em vulnerabilidade crítica que já tem correção publicada.
       - name: varrer
         run: |
           "$RUNNER_TEMP/build-image/scripts/install-grype.sh" "$RUNNER_TEMP/build-image/bin"
-          "$RUNNER_TEMP/build-image/bin/grype" "docker:$IMAGE:$TAG" --fail-on critical --only-fixed
+          # O relatório cita os nomes e as versões dos pacotes que estão na imagem.
+          "$RUNNER_TEMP/build-image/scripts/untrusted-output.sh" \
+            "$RUNNER_TEMP/build-image/bin/grype" "docker:$IMAGE:$TAG" --fail-on critical --only-fixed
 
       - name: entrar no registro
         if: inputs.push && steps.inputs.outputs.reuse != 'true'
         env:
           TOKEN: ${{ github.token }}
           REGISTRY: ${{ steps.inputs.outputs.registry }}
-        run: printf '%s' "$TOKEN" | docker login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+        run: |
+          untrusted="$RUNNER_TEMP/build-image/scripts/untrusted-output.sh"
+          # O erro do login traz o que o registro respondeu.
+          printf '%s' "$TOKEN" | "$untrusted" docker login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
 
       - name: publicar
         id: push
@@ -365,7 +395,8 @@ jobs:
             exit 0
           fi
           docker tag "$IMAGE:$TAG" "$IMAGE:in-$SUM"
-          docker push "$IMAGE:in-$SUM"
+          # A saída do push traz o que o registro respondeu.
+          "$RUNNER_TEMP/build-image/scripts/untrusted-output.sh" docker push "$IMAGE:in-$SUM"
 
       # O runner pode ser persistente: a credencial não fica no disco dele. Só a
       # configuração do job: sem ela, o docker logout tiraria o login de outro job.

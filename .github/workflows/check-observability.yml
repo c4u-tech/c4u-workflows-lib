@@ -21,11 +21,11 @@ name: check-observability
 # ambiente e são conferidas antes do uso.
 #
 # A imagem conferida pode ser de um estranho, num PR vindo de fork. Todo passo que
-# mostra no log texto que veio do produto (a saída do Docker sobre a imagem e as
-# dependências, os achados do script, a saída de erro do serviço e o fim do coletor) o
-# mostra por scripts/untrusted-output.sh, que para os comandos do workflow com uma marca
-# aleatória e os retoma depois, também quando o comando falha. Os ::error:: do próprio
-# workflow ficam fora desse trecho.
+# mostra no log texto que veio do produto ou do registro (a saída do Docker sobre o login,
+# a imagem e as dependências, os achados do script, a saída de erro do serviço e o fim do
+# coletor) o mostra por scripts/untrusted-output.sh, que para os comandos do workflow com
+# uma marca aleatória e os retoma depois, também quando o comando falha. Os ::error:: do
+# próprio workflow ficam fora desse trecho.
 on:
   workflow_call:
     inputs:
@@ -189,7 +189,7 @@ jobs:
           # O erro do registro e do Docker sobre a imagem pode trazer texto do produto.
           if [ "$LOGIN" = "true" ]; then
             trap 'docker logout "$REGISTRY" >/dev/null' EXIT
-            printf '%s' "$TOKEN" | docker login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+            printf '%s' "$TOKEN" | "$untrusted" docker login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
           fi
           "$untrusted" docker pull --quiet "$IMAGE"
 

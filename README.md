@@ -218,6 +218,17 @@ do Docker tem de ser o `default`; senão o job para logo no começo, com o motiv
 isola o daemon: as imagens, os contêineres e o cache de construção continuam
 compartilhados entre os jobs da mesma máquina.
 
+### O texto do produto e do registro no log
+
+O Dockerfile, a construção e a imagem são do produto, e o registro é o que quem chama
+escolheu. O que eles escrevem chega ao log do job: nos achados sobre o Dockerfile e sobre
+a imagem, na saída do `docker build`, do `docker login`, do `docker push` e do grype, e
+na saída de erro da busca da imagem de entradas iguais. Todo passo que mostra esse texto
+o mostra por `scripts/untrusted-output.sh`, como no `check-observability.yml`, e pelo
+mesmo motivo: está em [O texto do produto no log](#o-texto-do-produto-no-log), com o
+que não é garantido. O `push-image.sh` e o `reuse-image.sh` desarmam eles mesmos o que
+as ferramentas imprimem, com `| ` na frente de cada linha.
+
 ## O que o `check-observability.yml` faz
 
 Roda a imagem do serviço ao lado de um coletor OpenTelemetry que grava em arquivo, faz
@@ -299,7 +310,7 @@ compartilhados entre os jobs da mesma máquina.
 
 A imagem conferida pode ser de um estranho, num PR vindo de fork, e o que ela escreve
 chega ao log do job: nos achados do script, na saída de erro do serviço, no fim do log
-do coletor e no que o Docker diz da imagem e das dependências. Uma linha que começa com
+do coletor e no que o Docker diz do login, da imagem e das dependências. Uma linha que começa com
 `::` é lida pelo runner como comando do workflow, e com ela o produto forjaria um erro,
 esconderia texto do log (`::add-mask::`) ou desligaria os comandos. Por isso todo passo
 que mostra esse texto o mostra por `scripts/untrusted-output.sh`: antes vem

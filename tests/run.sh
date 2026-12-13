@@ -267,6 +267,20 @@ docker_config_run 1 "contexto atual que não é o default" buildx
 said "usa o contexto remote"
 no_config_left
 
+# O nome do contexto vem da configuração do usuário do runner, que outro job pode ter
+# escrito: um nome fora da forma dos nomes de contexto não é copiado para o ::error::.
+fixtures
+printf 'remote\n::add-mask::x\r::warning::y ##[group]z\n' >"$tmp/fixtures/context"
+touch "$tmp/fixtures/plugin-buildx"
+docker_config_run 1 "contexto atual com nome que forja comando" buildx
+said "usa um contexto que não é o default"
+if [ "$(tr '\r' '\n' <"$tmp/log" | grep -c '^[[:space:]]*::')" -ne 1 ] || grep -qF '##[' "$tmp/log"; then
+  echo "FALHOU: o nome do contexto forjou um comando do workflow"
+  sed 's/^/    /' "$tmp/log"
+  failures=$((failures + 1))
+fi
+no_config_left
+
 fixtures
 docker_config_run 2 "plugin desconhecido" buildx other
 said "uso:"
@@ -463,6 +477,72 @@ else
   failures=$((failures + 1))
 fi
 no_commands --wrapped
+
+# A entrada padrão chega ao comando: é por ela que o docker login recebe o token.
+# shellcheck disable=SC2016  # o $0 é do sh de dentro
+expect 0 "a entrada padrão chega ao comando" sh -c 'printf "entrada\n" | "$0" cat' "$untrusted_output"
+no_commands --wrapped
+said 'entrada'
+# Os scripts que citam no achado um texto do produto (o nome de uma imagem do
+# Dockerfile, o usuário da imagem) não o escapam: o workflow os roda por aqui.
+expect 1 "achado do check-dockerfile com ##[" "$untrusted_output" "$check_dockerfile" "$root/tests/dockerfiles/forged/Dockerfile"
+no_commands --wrapped
+said 'imagem de base sem digest: example.test/base:1#\u0023[error]forged'
+expect 1 "achado do check-image com comando do workflow" "$untrusted_output" "$check_image" $'x\n::error::forged\r::add-mask::y ##[group]z'
+no_commands --wrapped
+said '::error::forged\r::add-mask::y #\u0023[group]z'
+
+echo "== workflows"
+# Todo comando de um workflow cuja saída traz texto de fora (do produto, do registro, do
+# que o Docker e o grype dizem de uma imagem) vem logo depois de untrusted-output.sh. As
+# linhas continuadas com barra são juntadas, e os comentários ficam de fora. O
+# push-image.sh e o reuse-image.sh não entram na lista: desarmam o que imprimem.
+cat >"$tmp/workflows.mjs" <<'CHECK'
+import { readFileSync } from "node:fs";
+const commands = [
+  /docker (build|pull|push|login|run) /g,
+  /docker network connect /g,
+  /docker compose [^|;&]* up /g,
+  /docker logs --tail /g,
+  /"[^" ]*\/grype" /g,
+  /"[^" ]*\/check-dockerfile\.sh" /g,
+  /"[^" ]*\/check-image\.sh" /g,
+  /node "[^" ]*\/check-telemetry\.mjs" /g,
+  /cat "\$errors"/g,
+  /tail -n /g,
+];
+const behind = /("\$untrusted"|\/untrusted-output\.sh") +$/;
+const problems = [];
+let seen = 0;
+for (const file of process.argv.slice(2)) {
+  const lines = readFileSync(file, "utf8").replace(/\\\n\s*/g, "").split("\n");
+  lines.forEach((line) => {
+    if (/^\s*#/.test(line)) return;
+    for (const command of commands) {
+      for (const match of line.matchAll(command)) {
+        seen += 1;
+        if (!behind.test(line.slice(0, match.index))) problems.push(`${file}: ${line.trim()}`);
+      }
+    }
+  });
+}
+if (seen === 0) problems.push("nenhum comando da lista foi achado nos workflows");
+if (problems.length > 0) {
+  console.log(problems.join("\n"));
+  process.exit(1);
+}
+CHECK
+expect 0 "a saída com texto de fora passa por untrusted-output.sh" node "$tmp/workflows.mjs" \
+  "$root/.github/workflows/build-image.yml" "$root/.github/workflows/check-observability.yml"
+# A conferência acusa o comando solto, e não acusa o que vem depois do script.
+# shellcheck disable=SC2016  # o $untrusted é texto do workflow de exemplo
+printf '%s\n' '        run: docker build -t x .' '          "$untrusted" docker push x' >"$tmp/workflow-raw.yml"
+expect 1 "a conferência dos workflows acusa o comando solto" node "$tmp/workflows.mjs" "$tmp/workflow-raw.yml"
+said 'docker build -t x .'
+if grep -qF 'docker push' "$tmp/log"; then
+  echo "FALHOU: a conferência acusou um comando que vem depois de untrusted-output.sh"
+  failures=$((failures + 1))
+fi
 
 echo "== install-grype"
 # A soma fixada é a do pacote amd64: noutra arquitetura, recusa antes de baixar.
