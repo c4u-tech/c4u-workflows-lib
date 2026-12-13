@@ -267,6 +267,20 @@ docker_config_run 1 "contexto atual que não é o default" buildx
 said "usa o contexto remote"
 no_config_left
 
+# O nome do contexto vem da configuração do usuário do runner, que outro job pode ter
+# escrito: um nome fora da forma dos nomes de contexto não é copiado para o ::error::.
+fixtures
+printf 'remote\n::add-mask::x\r::warning::y ##[group]z\n' >"$tmp/fixtures/context"
+touch "$tmp/fixtures/plugin-buildx"
+docker_config_run 1 "contexto atual com nome que forja comando" buildx
+said "usa um contexto que não é o default"
+if [ "$(tr '\r' '\n' <"$tmp/log" | grep -c '^[[:space:]]*::')" -ne 1 ] || grep -qF '##[' "$tmp/log"; then
+  echo "FALHOU: o nome do contexto forjou um comando do workflow"
+  sed 's/^/    /' "$tmp/log"
+  failures=$((failures + 1))
+fi
+no_config_left
+
 fixtures
 docker_config_run 2 "plugin desconhecido" buildx other
 said "uso:"

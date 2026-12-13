@@ -33,10 +33,14 @@ if [ -z "${RUNNER_TEMP:-}" ] || [ ! -d "$RUNNER_TEMP" ] || [ -z "${GITHUB_ENV:-}
   exit 2
 fi
 
-# O contexto atual é lido da configuração que vale até aqui.
+# O contexto atual é lido da configuração que vale até aqui. O nome vem de um arquivo que
+# outro job no mesmo usuário pode ter escrito: só entra no ::error:: o que tem a forma de
+# um nome de contexto, e outro texto ali forjaria um comando do workflow.
 context="$(docker context show 2>/dev/null || true)"
 if [ -n "$context" ] && [ "$context" != default ]; then
-  echo "::error::o cliente Docker do runner usa o contexto $context, guardado na configuração do usuário, que este job não lê; use o contexto default, com DOCKER_HOST no ambiente do runner se o daemon não é o padrão"
+  named="um contexto que não é o default"
+  if [[ "$context" =~ ^[A-Za-z0-9][A-Za-z0-9_.+-]*$ ]]; then named="o contexto $context"; fi
+  echo "::error::o cliente Docker do runner usa $named, guardado na configuração do usuário, que este job não lê; use o contexto default, com DOCKER_HOST no ambiente do runner se o daemon não é o padrão"
   exit 1
 fi
 
