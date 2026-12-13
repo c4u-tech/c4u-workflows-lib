@@ -479,6 +479,7 @@ fi
 no_commands --wrapped
 
 # A entrada padrão chega ao comando: é por ela que o docker login recebe o token.
+# shellcheck disable=SC2016  # o $0 é do sh de dentro
 expect 0 "a entrada padrão chega ao comando" sh -c 'printf "entrada\n" | "$0" cat' "$untrusted_output"
 no_commands --wrapped
 said 'entrada'
