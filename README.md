@@ -1,9 +1,10 @@
 # c4u-workflows-lib
 
-Workflows reutilizáveis do GitHub Actions. Hoje há dois: `build-image.yml`, que
+Workflows reutilizáveis do GitHub Actions. Hoje há três: `build-image.yml`, que
 constrói a imagem de um serviço, confere, publica por digest e pede a implantação a um
-repositório de estado; e `check-observability.yml`, que confere se a imagem de um
-serviço segue o padrão de observabilidade.
+repositório de estado; `check-observability.yml`, que confere se a imagem de um
+serviço segue o padrão de observabilidade; e `request-promotion.yml`, que pede ao
+repositório de estado a promoção de um serviço.
 
 ## O que o `build-image.yml` faz
 
@@ -337,6 +338,56 @@ O script também roda à mão, sobre um diretório com `traces.jsonl`, `metrics.
 node scripts/check-telemetry.mjs [--profile=service|static] <diretório> <service.name esperado> [atributo=valor ...]
 ```
 
+## O que o `request-promotion.yml` faz
+
+Pede ao repositório de estado a promoção de um serviço e espera a resposta:
+
+1. Confere as entradas.
+2. Dispara o workflow `promote.yml` no ramo `main` do repositório de estado, com o nome
+   do serviço e a revisão de origem de quem chama (`<dono>/<repositório>@<commit>`).
+3. Acompanha a execução disparada e só termina verde se ela termina em sucesso. Uma
+   recusa do repositório de estado derruba o job, e o resumo dá o endereço da execução,
+   onde está o motivo.
+
+O pedido nunca leva uma imagem. Qual imagem é promovida, e se o pedido é aceito, decide
+o repositório de estado: este workflow não conhece as regras dele.
+
+### Como um produto chama
+
+```yaml
+name: promote
+
+on:
+  push:
+    branches: [prd]
+
+jobs:
+  api:
+    permissions:
+      contents: read
+      id-token: write
+    uses: c4u-tech/c4u-workflows-lib/.github/workflows/request-promotion.yml@<commit> # v2.1.0
+    with:
+      service: <produto>-api
+      state_repository: <dono>/<repositório de estado>
+      deploy_request_app_client_id: ${{ vars.DEPLOY_REQUEST_APP_CLIENT_ID }}
+    secrets:
+      deploy_request_app_private_key: ${{ secrets.DEPLOY_REQUEST_APP_PRIVATE_KEY }}
+```
+
+Um job por serviço, e o `on:` de quem chama diz em que ramo o pedido acontece. O
+aplicativo é o mesmo [que pede a implantação](#o-aplicativo-que-pede-a-implantação), e
+um PR de fork não recebe o segredo dele.
+
+| Entrada | Obrigatória | Padrão | O que é |
+| :--- | :--- | :--- | :--- |
+| `service` | sim | | Nome do serviço no repositório de estado |
+| `state_repository` | sim | | Repositório de estado, como `<dono>/<nome>` |
+| `deploy_request_app_client_id` | sim | | Client ID do aplicativo que faz o pedido |
+| `runner` | não | `ubuntu-latest` | Um rótulo, ou uma lista JSON de rótulos |
+
+O runner precisa de `bash`, `curl` e `node`. O prazo da espera é de 30 minutos.
+
 ## Desenvolver
 
 ```bash
@@ -352,6 +403,8 @@ portão do idioma dos nomes (`tests/check-identifiers.sh`) e o portão sobre est
 repositório. A CI roda os dois comandos acima e mais o `build-image.yml`
 inteiro sobre `tests/dockerfiles/good`, sem publicar. O `check-observability.yml` não
 roda na CI daqui: precisa de uma imagem que siga o padrão, e é provado por quem chama.
+O `request-promotion.yml` também não: precisa de um repositório de estado, e o script
+dele é coberto pelo `tests/run.sh` com uma API de mentira.
 
 Uma versão nova é uma etiqueta `vX.Y.Z` sobre um commit do `dev`.
 

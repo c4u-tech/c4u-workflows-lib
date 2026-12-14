@@ -640,6 +640,72 @@ if [ -e "$tmp/fixtures/dispatch-args" ]; then
   failures=$((failures + 1))
 fi
 
+echo "== request-promotion"
+request_promotion="$root/scripts/request-promotion.sh"
+
+fixtures
+echo '{"workflow_run_id":42}' >"$tmp/fixtures/dispatch"
+{ run queued null; run completed '"success"'; } >"$tmp/fixtures/runs"
+expect 0 "pede a promoção e acompanha até success" "$request_promotion" example-org/state example "$revision"
+body="$(cat "$tmp/fixtures/dispatch-args" 2>/dev/null)"
+for piece in '"ref":"main"' '"return_run_details":true' '"service":"example"' "\"source_revision\":\"$revision\"" 'repos/example-org/state/actions/workflows/promote.yml/dispatches'; do
+  if ! grep -qF -- "$piece" <<<"$body"; then
+    echo "FALHOU: o pedido de promoção não leva $piece"
+    failures=$((failures + 1))
+  fi
+done
+# O pedido escolhe o serviço e a revisão, e nunca a imagem.
+for piece in digest '"env"' sha256; do
+  if grep -qF -- "$piece" <<<"$body"; then
+    echo "FALHOU: o pedido de promoção leva $piece"
+    failures=$((failures + 1))
+  fi
+done
+if ! grep -q '^@/' <<<"$body"; then
+  echo "FALHOU: o pedido de promoção não leva o cabeçalho de autorização por descritor de arquivo"
+  failures=$((failures + 1))
+fi
+if grep -q fake "$tmp/log" || grep -q fake <<<"$body"; then
+  echo "FALHOU: o token apareceu na saída ou nos argumentos do curl"
+  failures=$((failures + 1))
+fi
+
+fixtures
+echo '{"workflow_run_id":42}' >"$tmp/fixtures/dispatch"
+run completed '"failure"' >"$tmp/fixtures/runs"
+expect 1 "a promoção é recusada pelo repositório de estado" "$request_promotion" example-org/state example "$revision"
+if grep -q 'actions/runs/42' "$tmp/log"; then
+  echo "ok: a recusa diz onde ler o motivo"
+else
+  echo "FALHOU: a recusa não diz onde ler o motivo"
+  failures=$((failures + 1))
+fi
+
+fixtures
+echo '{"workflow_run_id":42}' >"$tmp/fixtures/dispatch"
+run in_progress null >"$tmp/fixtures/runs"
+expect 3 "a promoção não termina até o prazo" env REQUEST_PROMOTION_DEADLINE_SECONDS=1 "$request_promotion" example-org/state example "$revision"
+
+fixtures
+echo '{}' >"$tmp/fixtures/dispatch"
+touch "$tmp/fixtures/dispatch-fail"
+expect 1 "o pedido de promoção é recusado pela API" "$request_promotion" example-org/state example "$revision"
+
+fixtures
+echo '{}' >"$tmp/fixtures/dispatch"
+expect 1 "resposta sem workflow_run_id na promoção" "$request_promotion" example-org/state example "$revision"
+
+fixtures
+expect 2 "recusa serviço com aspas na promoção" "$request_promotion" example-org/state 'a"b' "$revision"
+expect 2 "recusa repositório com caminho na promoção" "$request_promotion" ../state example "$revision"
+expect 2 "recusa revisão sem commit na promoção" "$request_promotion" example-org/state example example-org/example
+expect 2 "recusa um digest no lugar da revisão" "$request_promotion" example-org/state example "$digest"
+expect 2 "recusa argumento a mais na promoção" "$request_promotion" example-org/state example "$revision" true
+if [ -e "$tmp/fixtures/dispatch-args" ]; then
+  echo "FALHOU: um pedido de promoção recusado chegou à API"
+  failures=$((failures + 1))
+fi
+
 echo "== input-sum"
 input_sum="$root/scripts/input-sum.sh"
 repo="$tmp/sumrepo"
