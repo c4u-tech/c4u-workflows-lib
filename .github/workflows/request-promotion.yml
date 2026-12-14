@@ -1,0 +1,119 @@
+name: request-promotion
+
+# Pede ao repositório de estado a promoção de um serviço, e espera a resposta. É
+# chamado com `uses:` pelo repositório do produto, uma vez por serviço.
+#
+# O pedido leva o nome do serviço e o commit de quem chama, e mais nada: nunca uma
+# imagem. Qual imagem é promovida, e se o pedido é aceito, decide o repositório de
+# estado; este workflow só dispara o pedido e falha se ele não termina em sucesso.
+#
+# Quem chama dá as permissões do job: contents: read e id-token: write. O id-token
+# serve para este workflow descobrir em que commit ele mesmo está, e buscar o próprio
+# script nesse commit. Este workflow não declara permissões: uma declarada aqui e não
+# dada por quem chama faria a execução falhar antes de começar.
+#
+# Só duas ações, as duas do GitHub e fixadas por commit. Nenhuma entrada é
+# interpolada num comando: todas chegam por variável de ambiente e são conferidas
+# antes do uso.
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Nome do serviço no repositório de estado
+        type: string
+        required: true
+      state_repository:
+        description: Repositório de estado, como <dono>/<nome>
+        type: string
+        required: true
+      deploy_request_app_client_id:
+        description: Client ID do aplicativo do GitHub que faz o pedido
+        type: string
+        required: true
+      runner:
+        description: Runner do job. Um rótulo, ou uma lista JSON de rótulos
+        type: string
+        default: ubuntu-latest
+    secrets:
+      deploy_request_app_private_key:
+        description: Chave privada do aplicativo do GitHub que faz o pedido
+        required: true
+
+jobs:
+  request:
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 40
+    env:
+      SERVICE: ${{ inputs.service }}
+      STATE_REPOSITORY: ${{ inputs.state_repository }}
+    steps:
+      - name: conferir as entradas
+        id: state
+        run: |
+          refuse() {
+            echo "::error::$1"
+            exit 2
+          }
+          [[ "$SERVICE" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || refuse "service inválido"
+          [[ "$STATE_REPOSITORY" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || refuse "state_repository inválido: <dono>/<nome>"
+          {
+            echo "owner=${STATE_REPOSITORY%%/*}"
+            echo "name=${STATE_REPOSITORY##*/}"
+          } >>"$GITHUB_OUTPUT"
+
+      # O script mora no repositório deste workflow, e não no de quem chama. O commit
+      # em que este workflow está vem do token OIDC do job, que o GitHub assina:
+      # nenhuma entrada de quem chama escolhe de onde o script vem.
+      - name: descobrir o commit deste workflow
+        id: self
+        run: |
+          token="$(curl -fsS \
+            -H @<(printf 'Authorization: Bearer %s' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?falta a permissão id-token: write no job que chama}") \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=request-promotion")"
+          claims="$(node -e '
+            const token = JSON.parse(require("fs").readFileSync(0, "utf8")).value;
+            const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+            console.log(claims.job_workflow_ref.split("/").slice(0, 2).join("/"));
+            console.log(claims.job_workflow_sha);
+          ' <<<"$token")"
+          repository="$(sed -n 1p <<<"$claims")"
+          sha="$(sed -n 2p <<<"$claims")"
+          [[ "$repository" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || { echo "::error::repositório do workflow ilegível"; exit 1; }
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit do workflow ilegível"; exit 1; }
+          {
+            echo "repository=$repository"
+            echo "sha=$sha"
+          } >>"$GITHUB_OUTPUT"
+
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ steps.self.outputs.repository }}
+          ref: ${{ steps.self.outputs.sha }}
+          path: .request-promotion
+          persist-credentials: false
+
+      - name: guardar o script fora da área de trabalho
+        run: |
+          rm -rf "$RUNNER_TEMP/request-promotion"
+          mkdir -p "$RUNNER_TEMP/request-promotion"
+          mv .request-promotion/scripts "$RUNNER_TEMP/request-promotion/scripts"
+          rm -rf .request-promotion
+
+      # O token do aplicativo só dispara workflow, e só no repositório de estado.
+      # v3.4.0
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        id: app
+        with:
+          client-id: ${{ inputs.deploy_request_app_client_id }}
+          private-key: ${{ secrets.deploy_request_app_private_key }}
+          owner: ${{ steps.state.outputs.owner }}
+          repositories: ${{ steps.state.outputs.name }}
+          permission-actions: write
+
+      - name: pedir a promoção
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          "$RUNNER_TEMP/request-promotion/scripts/request-promotion.sh" \
+            "$STATE_REPOSITORY" "$SERVICE" "$GITHUB_REPOSITORY@$GITHUB_SHA"
