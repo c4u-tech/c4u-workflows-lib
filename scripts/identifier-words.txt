@@ -42,6 +42,7 @@ paths
 port
 private
 profile
+promotion
 push
 refused
 repository
