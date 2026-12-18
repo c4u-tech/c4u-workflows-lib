@@ -64,7 +64,9 @@ Com `reuse_paths`, o job dá também `attestations: write`: ver
 
 O mesmo workflow serve para conferir um PR sem publicar nada: com `push: false`, ele
 constrói, confere o Dockerfile e a imagem e varre, sem publicar e sem pedir implantação.
-Não precisa de segredo.
+Não precisa de segredo. Um PR de fork não recebe `id-token: write` no `pull_request`, e
+ali o workflow falha ao descobrir a própria versão: o job deve rodar só em PR do próprio
+repositório.
 
 ```yaml
 on:
@@ -233,7 +235,8 @@ repositório e a essa permissão: dispara workflow, e não lê nem escreve conte
 O aplicativo só dispara o workflow: quem pede é qualquer job que tenha a chave dele, e a
 revisão de origem é um texto que o pedido escolhe. Por isso o pedido leva também o token
 OIDC do job que pediu (entrada `origin_token`), com o repositório de estado por
-audiência. O GitHub assina esse token e ele diz o repositório, o commit e o workflow do
+audiência (escrita como em `state_repository`, que deve ser o nome exato do
+repositório, com a mesma caixa). O GitHub assina esse token e ele diz o repositório, o commit e o workflow do
 job. O que conferir nele é decisão do repositório de estado. Para isso o job que chama
 precisa de `id-token: write`, que o `build-image.yml` já exige.
 

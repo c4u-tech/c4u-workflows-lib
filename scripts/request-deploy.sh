@@ -14,7 +14,7 @@
 # Precisa também do token OIDC do job (ACTIONS_ID_TOKEN_REQUEST_URL e
 # ACTIONS_ID_TOKEN_REQUEST_TOKEN, que o job tem com id-token: write). Ele vai no pedido
 # como origin_token, com o repositório de estado por audiência: é a prova, assinada pelo
-# GitHub, de qual job pediu. O que conferir nele é decisão do repositório de estado.
+# GitHub, de qual job pediu. O corpo, que o leva, também vai por descritor de arquivo. O que conferir nele é decisão do repositório de estado.
 # Sem o token do job, sai com 2, antes de qualquer pedido.
 set -euo pipefail
 
@@ -76,7 +76,7 @@ echo "::add-mask::$origin_token"
 
 body="$(printf '{"ref":"main","return_run_details":true,"inputs":{"service":"%s","env":"%s","digest":"%s","source_revision":"%s","origin_token":"%s"}}' \
   "$service" "$environment" "$digest" "$revision" "$origin_token")"
-if ! response="$(call -X POST -d "$body" "$api/repos/$repo/actions/workflows/deploy.yml/dispatches")"; then
+if ! response="$(call -X POST --data-binary @<(printf '%s' "$body") "$api/repos/$repo/actions/workflows/deploy.yml/dispatches")"; then
   echo "request-deploy.sh: a API recusou o pedido de implantação" >&2
   exit 1
 fi

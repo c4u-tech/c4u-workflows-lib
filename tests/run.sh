@@ -34,6 +34,12 @@ url="$prev"
 case "$url" in
   */dispatches)
     printf '%s\n' "$@" >"$FIXTURES/dispatch-args"
+    # O corpo que vai por --data-binary @<arquivo> é lido aqui, enquanto o descritor existe.
+    p2=""
+    for arg in "$@"; do
+      case "$p2" in --data-binary) case "$arg" in @*) cat "${arg#@}" >"$FIXTURES/dispatch-body" ;; esac ;; esac
+      p2="$arg"
+    done
     # Com o arquivo dispatch-fail, o pedido é recusado, como num 401 ou num 404.
     [ -f "$FIXTURES/dispatch-fail" ] && exit 22
     cat "$FIXTURES/dispatch"
@@ -579,18 +585,31 @@ fixtures
 echo '{"workflow_run_id":42,"run_url":"https://api.example.test/runs/42"}' >"$tmp/fixtures/dispatch"
 { run queued null; run in_progress null; run completed '"success"'; } >"$tmp/fixtures/runs"
 expect 0 "pede e acompanha até success" "$request_deploy" example-org/state example stg "$digest" "$revision" true
-body="$(cat "$tmp/fixtures/dispatch-args" 2>/dev/null)"
-for piece in '"ref":"main"' '"return_run_details":true' '"service":"example"' '"env":"stg"' "\"digest\":\"$digest\"" "\"source_revision\":\"$revision\"" '"origin_token":"aaa.bbb.ccc"' 'repos/example-org/state/actions/workflows/deploy.yml/dispatches'; do
+args="$(cat "$tmp/fixtures/dispatch-args" 2>/dev/null)"
+body="$(cat "$tmp/fixtures/dispatch-body" 2>/dev/null)"
+if grep -qE 'aaa\.bbb\.ccc|origin_token' <<<"$args"; then
+  echo "FALHOU: o token de origem foi a argumento do curl, visível na lista de processos"
+  failures=$((failures + 1))
+fi
+if ! grep -q '^@/' <<<"$(grep -A1 -x -- '--data-binary' <<<"$args")"; then
+  echo "FALHOU: o corpo do pedido não vai por descritor de arquivo"
+  failures=$((failures + 1))
+fi
+for piece in '"ref":"main"' '"return_run_details":true' '"service":"example"' '"env":"stg"' "\"digest\":\"$digest\"" "\"source_revision\":\"$revision\"" '"origin_token":"aaa.bbb.ccc"'; do
   if ! grep -qF -- "$piece" <<<"$body"; then
     echo "FALHOU: o pedido não leva $piece"
     failures=$((failures + 1))
   fi
 done
-if ! grep -q '^@/' <<<"$body"; then
+if ! grep -qF -- 'repos/example-org/state/actions/workflows/deploy.yml/dispatches' <<<"$args"; then
+  echo "FALHOU: o pedido não vai ao deploy.yml do repositório de estado"
+  failures=$((failures + 1))
+fi
+if ! grep -q '^@/' <<<"$args"; then
   echo "FALHOU: o pedido não leva o cabeçalho de autorização por descritor de arquivo"
   failures=$((failures + 1))
 fi
-if grep -q fake "$tmp/log" || grep -q fake <<<"$body"; then
+if grep -q fake "$tmp/log" || grep -q fake <<<"$args"; then
   echo "FALHOU: o token apareceu na saída ou nos argumentos do curl"
   failures=$((failures + 1))
 fi
