@@ -10,6 +10,12 @@
 # Precisa de GH_TOKEN, com permissão de disparar workflow no repositório de estado. O
 # token nunca é impresso e vai ao curl por descritor de arquivo, e não por argumento:
 # argumento aparece na lista de processos do runner.
+#
+# Precisa também do token OIDC do job (ACTIONS_ID_TOKEN_REQUEST_URL e
+# ACTIONS_ID_TOKEN_REQUEST_TOKEN, que o job tem com id-token: write). Ele vai no pedido
+# como origin_token, com o repositório de estado por audiência: é a prova, assinada pelo
+# GitHub, de qual job pediu. O corpo, que o leva, também vai por descritor de arquivo. O que conferir nele é decisão do repositório de estado.
+# Sem o token do job, sai com 2, antes de qualquer pedido.
 set -euo pipefail
 
 [ "$#" -eq 6 ] || { echo "uso: request-deploy.sh <repositório> <serviço> <ambiente> <digest> <revisão> <true|false>" >&2; exit 2; }
@@ -26,6 +32,9 @@ refuse() {
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || refuse "digest inválido: sha256 e 64 dígitos hexadecimais"
 [[ "$revision" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@[0-9a-f]{40}$ ]] || refuse "revisão de origem inválida: <dono>/<repositório>@<commit>"
 [[ "$wait" =~ ^(true|false)$ ]] || refuse "esperar é true ou false"
+
+[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] ||
+  refuse "falta o token do job: o job que chama precisa de id-token: write"
 
 api="${GITHUB_API_URL:-https://api.github.com}"
 deadline="${REQUEST_DEPLOY_DEADLINE_SECONDS:-2400}"
@@ -54,9 +63,20 @@ note() {
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "$1" >>"$GITHUB_STEP_SUMMARY"; fi
 }
 
-body="$(printf '{"ref":"main","return_run_details":true,"inputs":{"service":"%s","env":"%s","digest":"%s","source_revision":"%s"}}' \
-  "$service" "$environment" "$digest" "$revision")"
-if ! response="$(call -X POST -d "$body" "$api/repos/$repo/actions/workflows/deploy.yml/dispatches")"; then
+# O token do job, com o repositório de estado por audiência. Mascarado antes de qualquer
+# uso, e lido sem passar por argumento nem por log.
+if ! token_response="$(curl -fsS --max-time 30 \
+  -H @<(printf 'Authorization: Bearer %s' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN") \
+  "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$repo")"; then
+  refuse "o GitHub não deu o token do job"
+fi
+origin_token="$(field value <<<"$token_response")"
+[[ "$origin_token" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]] || refuse "o token do job veio fora da forma de um JWT"
+echo "::add-mask::$origin_token"
+
+body="$(printf '{"ref":"main","return_run_details":true,"inputs":{"service":"%s","env":"%s","digest":"%s","source_revision":"%s","origin_token":"%s"}}' \
+  "$service" "$environment" "$digest" "$revision" "$origin_token")"
+if ! response="$(call -X POST --data-binary @<(printf '%s' "$body") "$api/repos/$repo/actions/workflows/deploy.yml/dispatches")"; then
   echo "request-deploy.sh: a API recusou o pedido de implantação" >&2
   exit 1
 fi

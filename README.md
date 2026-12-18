@@ -60,6 +60,35 @@ Dependabot do produto (ecossistema `github-actions`) abre o PR quando sai versã
 Com `reuse_paths`, o job dá também `attestations: write`: ver
 [Reaproveitar a imagem](#reaproveitar-a-imagem).
 
+### Nos PRs do produto
+
+O mesmo workflow serve para conferir um PR sem publicar nada: com `push: false`, ele
+constrói, confere o Dockerfile e a imagem e varre, sem publicar e sem pedir implantação.
+Não precisa de segredo. Um PR de fork não recebe `id-token: write` no `pull_request`, e
+ali o workflow falha ao descobrir a própria versão: o job deve rodar só em PR do próprio
+repositório.
+
+```yaml
+on:
+  pull_request:
+
+jobs:
+  api:
+    permissions:
+      contents: read
+      id-token: write
+    uses: c4u-tech/c4u-workflows-lib/.github/workflows/build-image.yml@<commit> # v3.0.0
+    with:
+      context: services/api
+      image: ghcr.io/<dono>/<produto>-api
+      tag: ${{ github.sha }}
+      push: false
+```
+
+As permissões são só `contents: read` e `id-token: write`: o `id-token` serve para o
+workflow achar a própria versão. Sem `push`, o workflow não faz login no registro e não
+usa o aplicativo.
+
 ### Ramos
 
 A implantação em staging acontece em push no ramo `stg` do produto, e só nele: é o
@@ -200,6 +229,20 @@ os `build_args`, e procura no registro a marca `in-<soma>`.
 Um aplicativo do GitHub com uma permissão só, Actions com leitura e escrita, instalado
 só no repositório de estado. O token que o workflow emite com ele é restrito a esse
 repositório e a essa permissão: dispara workflow, e não lê nem escreve conteúdo.
+
+### A prova de origem
+
+O aplicativo só dispara o workflow: quem pede é qualquer job que tenha a chave dele, e a
+revisão de origem é um texto que o pedido escolhe. Por isso o pedido leva também o token
+OIDC do job que pediu (entrada `origin_token`), com o repositório de estado por
+audiência (escrita como em `state_repository`, que deve ser o nome exato do
+repositório, com a mesma caixa). O GitHub assina esse token e ele diz o repositório, o commit e o workflow do
+job. O que conferir nele é decisão do repositório de estado. Para isso o job que chama
+precisa de `id-token: write`, que o `build-image.yml` já exige.
+
+**`v3.0.0`.** O pedido passa a levar `origin_token`. Um repositório de estado que não
+declara essa entrada recusa o pedido: ele precisa aceitá-la antes de o produto subir para
+a `v3.0.0`.
 
 ### O que o runner precisa ter
 
