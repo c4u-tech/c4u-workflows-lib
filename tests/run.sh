@@ -18,6 +18,9 @@ mkdir -p "$tmp/bin"
 #                            o arquivo $FIXTURES/dispatch
 #   .../actions/runs/<id> -> devolve a primeira linha de $FIXTURES/runs e a tira da
 #                            fila; a última linha se repete para sempre
+#   ...audience=...       -> o pedido do token do job: guarda o endereço em
+#                            $FIXTURES/token-url, os argumentos em $FIXTURES/token-args
+#                            e devolve $FIXTURES/token, ou um token de mentira
 #   qualquer outro, com -o -> é o download: copia $FIXTURES/download para o destino
 cat >"$tmp/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
@@ -34,6 +37,11 @@ case "$url" in
     # Com o arquivo dispatch-fail, o pedido é recusado, como num 401 ou num 404.
     [ -f "$FIXTURES/dispatch-fail" ] && exit 22
     cat "$FIXTURES/dispatch"
+    ;;
+  *audience=*)
+    printf '%s\n' "$url" >"$FIXTURES/token-url"
+    printf '%s\n' "$@" >"$FIXTURES/token-args"
+    if [ -f "$FIXTURES/token" ]; then cat "$FIXTURES/token"; else echo '{"value":"aaa.bbb.ccc"}'; fi
     ;;
   */actions/runs/*)
     # Com o arquivo slow, cada consulta demora dois segundos de verdade e é contada.
@@ -114,7 +122,9 @@ no_commands() {
 expect() {
   local want="$1" title="$2" got
   shift 2
-  PATH="$tmp/bin:$PATH" FIXTURES="$tmp/fixtures" GH_TOKEN=fake "$@" >"$tmp/log" 2>&1
+  PATH="$tmp/bin:$PATH" FIXTURES="$tmp/fixtures" GH_TOKEN=fake \
+    ACTIONS_ID_TOKEN_REQUEST_URL="https://token.example.test/id?api=1" ACTIONS_ID_TOKEN_REQUEST_TOKEN=idfake \
+    "$@" >"$tmp/log" 2>&1
   got=$?
   if [ "$got" -eq "$want" ]; then
     echo "ok: $title"
@@ -570,7 +580,7 @@ echo '{"workflow_run_id":42,"run_url":"https://api.example.test/runs/42"}' >"$tm
 { run queued null; run in_progress null; run completed '"success"'; } >"$tmp/fixtures/runs"
 expect 0 "pede e acompanha até success" "$request_deploy" example-org/state example stg "$digest" "$revision" true
 body="$(cat "$tmp/fixtures/dispatch-args" 2>/dev/null)"
-for piece in '"ref":"main"' '"return_run_details":true' '"service":"example"' '"env":"stg"' "\"digest\":\"$digest\"" "\"source_revision\":\"$revision\"" 'repos/example-org/state/actions/workflows/deploy.yml/dispatches'; do
+for piece in '"ref":"main"' '"return_run_details":true' '"service":"example"' '"env":"stg"' "\"digest\":\"$digest\"" "\"source_revision\":\"$revision\"" '"origin_token":"aaa.bbb.ccc"' 'repos/example-org/state/actions/workflows/deploy.yml/dispatches'; do
   if ! grep -qF -- "$piece" <<<"$body"; then
     echo "FALHOU: o pedido não leva $piece"
     failures=$((failures + 1))
@@ -582,6 +592,31 @@ if ! grep -q '^@/' <<<"$body"; then
 fi
 if grep -q fake "$tmp/log" || grep -q fake <<<"$body"; then
   echo "FALHOU: o token apareceu na saída ou nos argumentos do curl"
+  failures=$((failures + 1))
+fi
+if grep -qx 'https://token.example.test/id?api=1&audience=example-org/state' "$tmp/fixtures/token-url"; then
+  echo "ok: o token do job pede a audiência do repositório de estado"
+else
+  echo "FALHOU: o endereço do token não leva audience=example-org/state"
+  sed 's/^/    /' "$tmp/fixtures/token-url"
+  failures=$((failures + 1))
+fi
+if ! grep -q '^@/' "$tmp/fixtures/token-args"; then
+  echo "FALHOU: o pedido do token não leva o cabeçalho por descritor de arquivo"
+  failures=$((failures + 1))
+fi
+if grep -q idfake "$tmp/fixtures/token-args"; then
+  echo "FALHOU: o token de pedido do job apareceu nos argumentos do curl"
+  failures=$((failures + 1))
+fi
+if grep -q aaa.bbb.ccc <<<"$(grep -v '^::add-mask::' "$tmp/log")"; then
+  echo "FALHOU: o token do job apareceu na saída"
+  failures=$((failures + 1))
+fi
+if grep -qx '::add-mask::aaa.bbb.ccc' "$tmp/log"; then
+  echo "ok: o token do job é mascarado"
+else
+  echo "FALHOU: o token do job não é mascarado"
   failures=$((failures + 1))
 fi
 
@@ -637,6 +672,28 @@ expect 2 "recusa ambiente desconhecido" "$request_deploy" example-org/state exam
 expect 2 "recusa revisão sem commit" "$request_deploy" example-org/state example stg "$digest" example-org/example true
 if [ -e "$tmp/fixtures/dispatch-args" ]; then
   echo "FALHOU: um pedido recusado chegou à API"
+  failures=$((failures + 1))
+fi
+
+# Sem o token do job não há prova de origem: recusa antes do pedido.
+fixtures
+echo '{"workflow_run_id":42}' >"$tmp/fixtures/dispatch"
+expect 2 "request-deploy recusa sem o token do job, antes do pedido" \
+  env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN "$request_deploy" example-org/state example stg "$digest" "$revision" true
+expect 2 "request-deploy recusa só com o endereço do token" \
+  env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN "$request_deploy" example-org/state example stg "$digest" "$revision" true
+if [ -e "$tmp/fixtures/dispatch-args" ]; then
+  echo "FALHOU: o pedido sem token do job chegou à API"
+  failures=$((failures + 1))
+fi
+fixtures
+echo '{"workflow_run_id":42}' >"$tmp/fixtures/dispatch"
+echo '{"value":"não-é-jwt"}' >"$tmp/fixtures/token"
+expect 2 "request-deploy recusa token fora da forma de três partes" "$request_deploy" example-org/state example stg "$digest" "$revision" true
+echo '{}' >"$tmp/fixtures/token"
+expect 2 "request-deploy recusa resposta do token sem value" "$request_deploy" example-org/state example stg "$digest" "$revision" true
+if [ -e "$tmp/fixtures/dispatch-args" ]; then
+  echo "FALHOU: o pedido com token malformado chegou à API"
   failures=$((failures + 1))
 fi
 
